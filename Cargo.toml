@@ -1,0 +1,19 @@
+[package]
+name = "nitro-rs"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+axum = "0.8.9"
+serde = { version = "1.0.229", features = ["derive"] }
+socketioxide = { version = "0.18.9", features = ["state"] }
+tokio = { version = "1.54.1", features = ["full"] }
+tower-http = { version = "0.7.1", features = ["cors", "trace"] }
+serde_json = "1"
+rust_socketio = { version = "0.6.0", features = ["async"] }
+futures-util = "0.3"
+uuid = { version = "1", features = ["v4"] }
+moka = { version = "0.12", features = ["sync"] }
+tokio-cron-scheduler = { version = "0.15.1", features = ["signal"] }
+alloy = { version = "2.7.0", features = ["full"] }
+sqlx = { version = "0.9.1", features = ["runtime-tokio", "sqlite", "migrate"] }

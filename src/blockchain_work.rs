@@ -1,10 +1,10 @@
 use crate::AppState;
 
-// use alloy::{
-//     primitives::{U256, address},
-//     providers::ProviderBuilder,
-//     sol,
-// };
+use alloy::{
+    primitives::{U256, address},
+    providers::ProviderBuilder,
+    sol,
+};
 use std::{ 
     sync::Arc, 
     // time::Duration
@@ -17,13 +17,12 @@ use std::error::Error;
 // };
 use sqlx::{QueryBuilder, Sqlite};
 use sqlx::types::Json;
+use tokio::time::{
+    sleep, 
+    Duration
+};
 // use sqlx::SqlitePool;
 
-
-
-const COLS_PER_ROW: usize = 19;
-const MAX_BINDS: usize = 30_000;
-const ROWS_PER_CHUNK: usize = MAX_BINDS / COLS_PER_ROW;
 
 
 
@@ -35,7 +34,41 @@ pub async fn load_all_e5_events(state: &Shared) -> Result<(), Box<dyn Error>> {
         let e5_rpcs = get_e5_rpcs(state, &e5_info.e5).await?;
         let e5_addresses = get_e5_addresses(&state, &e5_info.e5).await?;
         let rpc_to_use = get_working_e5_rpc_to_use(&e5_rpcs).await;
-        E5s::load_newer_event_data(&state, &e5_info, &rpc_to_use, &e5_addresses[0]).await?;
+        sleep(Duration::from_millis(2000)).await;
+        let block_height: u64;
+        let mut new_objects: Vec<Vec<U256>>;
+
+        if e5_info.e5 == "E25" {
+            (block_height, new_objects) = Old_E5s::load_newer_event_data(&state, &e5_info, &rpc_to_use, &e5_addresses[0]).await?;
+        }else{
+            (block_height, new_objects) = E5s::load_newer_event_data(&state, &e5_info, &rpc_to_use, &e5_addresses[0]).await?;
+        }
+        sleep(Duration::from_millis(2000)).await;
+        
+        E52s::load_newer_event_data(&state, &e5_info, &rpc_to_use, &e5_addresses[1], &block_height).await?;
+        sleep(Duration::from_millis(2000)).await;
+        
+        F5s::load_newer_event_data(&state, &e5_info, &rpc_to_use, &e5_addresses[2], &block_height, &mut new_objects[2/* new_subscriptions */]).await?;
+        sleep(Duration::from_millis(2000)).await;
+        
+        G5s::load_newer_event_data(&state, &e5_info, &rpc_to_use, &e5_addresses[3], &block_height, &mut new_objects[2/* new_contracts */]).await?;
+        sleep(Duration::from_millis(2000)).await;
+
+        G52s::load_newer_event_data(&state, &e5_info, &rpc_to_use, &e5_addresses[4], &block_height).await?;
+        sleep(Duration::from_millis(2000)).await;
+
+        H5s::load_newer_event_data(&state, &e5_info, &rpc_to_use, &e5_addresses[5], &block_height ,&mut new_objects[1/* new_exchanges */]).await?;
+        sleep(Duration::from_millis(2000)).await;
+
+        if e5_info.e5 == "E25" {
+            Old_H52s::load_newer_event_data(&state, &e5_info, &rpc_to_use, &e5_addresses[6], &block_height).await?;
+            sleep(Duration::from_millis(2000)).await;
+        }else{
+            H52s::load_newer_event_data(&state, &e5_info, &rpc_to_use, &e5_addresses[6], &block_height).await?;
+            sleep(Duration::from_millis(2000)).await;
+        }
+        
+
     }
 
     Ok(())
@@ -152,7 +185,7 @@ async fn get_working_e5_rpc_to_use(
     &rpcs[0]
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, sqlx::FromRow)]
 pub struct EventLog {
     pub p1: String,
     pub p2: String,
@@ -184,7 +217,7 @@ pub async fn insert_logs_into_db(
     let mut tx = state.db.begin().await?;
     let mut inserted = 0u64;
 
-    for chunk in rows.chunks(1000) {
+    for chunk in rows.chunks(900) {
         let mut qb: QueryBuilder<Sqlite> = QueryBuilder::new(
             "INSERT INTO event_logs (
                 p1, p2, p3, p4, p5, p6, p7, p8, p9, p10, p11,
@@ -224,6 +257,55 @@ pub async fn insert_logs_into_db(
 
 
 
+#[derive(Debug, Clone, sqlx::FromRow)]
+pub struct E5Object {
+    #[sqlx(json)]
+    pub data: Vec<Vec<String>>,
+    pub object_id: i64,
+    pub object_e5_id: String,
+    pub e5: String,
+    pub is_e_token: bool,
+}
+
+pub async fn upsert_e5_objects(
+    state: &Shared,
+    objects: &[E5Object],
+) -> Result<u64, sqlx::Error> {
+    if objects.is_empty() {
+        return Ok(0);
+    }
+
+    let mut tx = state.db.begin().await?;
+    let mut changed = 0u64;
+
+    for chunk in objects.chunks(900) {
+        let mut qb: QueryBuilder<Sqlite> =
+            QueryBuilder::new("INSERT INTO e5_objects (object_id, object_e5_id, data, e5, is_e_token) ");
+
+        qb.push_values(chunk, |mut b, o| {
+            b.push_bind(o.object_id)
+            .push_bind(&o.object_e5_id)
+            .push_bind(Json(&o.data))
+            .push_bind(&o.e5)
+            .push_bind(o.is_e_token);
+        });
+
+        qb.push(
+            " ON CONFLICT(object_id, e5) DO UPDATE SET data = excluded.data \
+             WHERE e5_objects.data IS NOT excluded.data",
+        );
+
+        changed += qb.build().execute(&mut *tx).await?.rows_affected();
+    }
+
+    tx.commit().await?;
+    Ok(changed)
+}
+
+
+
+
+
 
 
 
@@ -256,6 +338,10 @@ pub mod E5s {
         error::Error,
         str::FromStr
     };
+    use tokio::time::{
+        sleep, 
+        Duration
+    };
     type Shared = Arc<AppState>;
 
     sol!(
@@ -271,7 +357,7 @@ pub mod E5s {
         e5_info: &E5SequencingInfo,
         rpc: &E5RPC,
         address_row: &AddressRow,
-    ) -> Result<(), Box<dyn Error>> {
+    ) -> Result<(u64, Vec<Vec<U256>>), Box<dyn Error>> {
         let rpc_url: alloy::transports::http::reqwest::Url = rpc.link.parse()?;
         let provider = ProviderBuilder::new().connect_http(rpc_url);
         let contract_address = Address::from_str(&address_row.address)?;
@@ -286,10 +372,12 @@ pub mod E5s {
         };
 
         let block_height = contract.f147(U256::from(3/* get_block_number */)).call().await?;
+        let block_height = u64::try_from(block_height)?;
+        let mut new_objects: Vec<Vec<U256>> = vec![Vec::new(), Vec::new(), Vec::new()];
         loop{
             let mut to_block = from_block + e5_info.iteration;
-            if U256::from(to_block) > block_height {
-                to_block = u64::try_from(block_height)?;
+            if to_block > block_height {
+                to_block = block_height;
             }
 
             if from_block == to_block {
@@ -342,6 +430,15 @@ pub mod E5s {
                             e5: String::from(&e5_info.e5),
                             tx_hash,
                         });
+                        if e.p1 == U256::from(30/* 30(contract_obj_id) */) {
+                            new_objects[0/* new_contracts */].push(e.p1)
+                        }
+                        else if e.p1 == U256::from(31/* 31(token_exchange) */) {
+                            new_objects[1/* new_exchanges */].push(e.p1)
+                        }
+                        else if e.p1 == U256::from(33/* 33(subscription_object) */) {
+                            new_objects[2/* new_subscriptions */].push(e.p1)
+                        }
                     },
                     E5::E5Events::e2(e) => {
                         all_events.push(EventLog {
@@ -493,19 +590,12 @@ pub mod E5s {
             }
 
             insert_logs_into_db(&state, &all_events).await?;
+            sleep(Duration::from_millis(2000)).await;
 
             from_block = to_block + 1;
         }
 
-        
-
-        
-
-        
-
-        
-
-        Ok(())
+        Ok((block_height, new_objects))
     }
 
     fn event_name(ev: &E5::E5Events) -> &'static str {
@@ -522,12 +612,36 @@ pub mod E5s {
 }
 
 pub mod Old_E5s {
+    use crate::AppState;
     use alloy::{
-        primitives::{U256, address},
-        providers::ProviderBuilder,
-        transports::http::reqwest,
+        // eips::BlockNumberOrTag,
+        primitives::{U256, Address},
+        providers::{Provider, ProviderBuilder},
+        // transports::http::reqwest,
+        rpc::types::{Filter, Log},
+        sol_types::SolEventInterface,
         sol,
     };
+    use crate::blockchain_work::{
+        E5SequencingInfo,
+        E5RPC,
+        AddressRow,
+        EventLog,
+        insert_logs_into_db
+    };
+    use std::{ 
+        sync::Arc, 
+        // time::Duration
+    };
+    use std::{
+        error::Error,
+        str::FromStr
+    };
+    use tokio::time::{
+        sleep, 
+        Duration
+    };
+    type Shared = Arc<AppState>;
 
     sol!(
         #[allow(missing_docs)]
@@ -535,15 +649,297 @@ pub mod Old_E5s {
         E5_OLD,
         "abis/E5.json"
     );
+
+    pub async fn load_newer_event_data(
+        state: &Shared,
+        e5_info: &E5SequencingInfo,
+        rpc: &E5RPC,
+        address_row: &AddressRow,
+    ) -> Result<(u64, Vec<Vec<U256>>), Box<dyn Error>> {
+        let rpc_url: alloy::transports::http::reqwest::Url = rpc.link.parse()?;
+        let provider = ProviderBuilder::new().connect_http(rpc_url);
+        let contract_address = Address::from_str(&address_row.address)?;
+        let contract = E5_OLD::new(
+            contract_address,
+            &provider,
+        );
+
+        let mut from_block = match e5_info.current_block {
+            0 => e5_info.first_block,
+            _ => e5_info.current_block,
+        };
+
+        let block_height = contract.f147(U256::from(3/* get_block_number */)).call().await?;
+        let block_height = u64::try_from(block_height)?;
+        let mut new_objects: Vec<Vec<U256>> = vec![Vec::new(), Vec::new(), Vec::new()];
+        loop{
+            let mut to_block = from_block + e5_info.iteration;
+            if to_block > block_height {
+                to_block = block_height;
+            }
+
+            if from_block == to_block {
+                break;
+            }
+
+            let filter = Filter::new()
+                .address(contract_address)
+                .from_block(from_block)
+                .to_block(to_block);
+
+            let logs = provider.get_logs(&filter).await?;
+            let mut events: Vec<(E5_OLD::E5_OLDEvents, Log)> = logs
+            .into_iter()
+            .filter_map(|log| {
+                E5_OLD::E5_OLDEvents::decode_log(&log.inner)
+                    .ok()
+                    .map(|decoded| (decoded.data, log))
+            }).collect();
+
+            events.sort_by_key(|(ev, _)| event_name(ev));
+
+            let mut all_events: Vec<EventLog> = Vec::new();
+
+            for (ev, log) in &events {
+                // let event_name_id = event_name(ev);
+                let block_number = log.block_number.unwrap_or_else(|| { 0 });
+                let block_timestamp = log.block_timestamp.unwrap_or_else(||{ 0 });
+                let tx_hash = log.transaction_hash.map(|h| h.to_string()).unwrap_or_else(||{ String::from("e") });
+                match ev {
+                    E5_OLD::E5_OLDEvents::e1(e) => {
+                        all_events.push(EventLog {
+                            p1: e.p1.to_string(),
+                            p2: e.p2.to_string(),
+                            p3: e.p3.to_string(),
+                            p4: e.p4.to_string(),
+                            p5: e.p5.to_string(),
+
+                            p6: String::new(),
+                            p7: String::new(),
+                            p8: String::new(),
+                            p9: String::new(),
+                            p10: String::new(),
+                            p11: String::new(),
+                            block_number: block_number,
+                            block_timestamp: block_timestamp,
+                            event_name: String::from("e1"),
+                            contract_name: String::from("E5"),
+                            addresses: vec![String::new()],
+                            e5: String::from(&e5_info.e5),
+                            tx_hash,
+                        });
+                        if e.p1 == U256::from(30/* 30(contract_obj_id) */) {
+                            new_objects[0/* new_contracts */].push(e.p1)
+                        }
+                        else if e.p1 == U256::from(31/* 31(token_exchange) */) {
+                            new_objects[1/* new_exchanges */].push(e.p1)
+                        }
+                        else if e.p1 == U256::from(33/* 33(subscription_object) */) {
+                            new_objects[2/* new_subscriptions */].push(e.p1)
+                        }
+                    },
+                    E5_OLD::E5_OLDEvents::e2(e) => {
+                        all_events.push(EventLog {
+                            p1: e.p1.to_string(),
+                            p2: e.p2.to_string(),
+                            p3: e.p3.to_string(),
+                            p4: e.p4.to_string(),
+                            p5: e.p5.to_string(),
+                            p6: e.p6.to_string(),
+                            p7: e.p7.to_string(),
+
+                            p8: String::new(),
+                            p9: String::new(),
+                            p10: String::new(),
+                            p11: String::new(),
+                            block_number: block_number,
+                            block_timestamp: block_timestamp,
+                            event_name: String::from("e2"),
+                            contract_name: String::from("E5"),
+                            addresses: vec![String::new()],
+                            e5: String::from(&e5_info.e5),
+                            tx_hash,
+                        });
+                    },
+                    E5_OLD::E5_OLDEvents::e3(e) => {
+                        all_events.push(EventLog {
+                            p1: e.p1.to_string(),
+                            p2: e.p2.to_string(),
+                            p3: e.p3.to_string(),
+                            p4: e.p4.to_string(),
+
+                            p5: String::new(),
+                            p6: String::new(),
+                            p7: String::new(),
+                            p8: String::new(),
+                            p9: String::new(),
+                            p10: String::new(),
+                            p11: String::new(),
+                            block_number: block_number,
+                            block_timestamp: block_timestamp,
+                            event_name: String::from("e3"),
+                            contract_name: String::from("E5"),
+                            addresses: vec![String::new()],
+                            e5: String::from(&e5_info.e5),
+                            tx_hash,
+                        });
+                    },
+                    E5_OLD::E5_OLDEvents::e4(e) => {
+                        all_events.push(EventLog {
+                            p1: e.p1.to_string(),
+                            p2: e.p2.to_string(),
+                            p3: e.p3.to_string(),
+                            p4: e.p4.to_string(),
+                            p5: e.p5.to_string(),
+                            p6: e.p6.to_string(),
+                            p7: e.p7.to_string(),
+                            p8: e.p8.to_string(),
+                            p9: e.p9.to_string(),
+                            p10: e.p10.to_string(),
+                            p11: e.p11.to_string(),
+
+                            block_number: block_number,
+                            block_timestamp: block_timestamp,
+                            event_name: String::from("e4"),
+                            contract_name: String::from("E5"),
+                            addresses: vec![String::new()],
+                            e5: String::from(&e5_info.e5),
+                            tx_hash,
+                        });
+                    },
+                    E5_OLD::E5_OLDEvents::e5(e) => {
+                        all_events.push(EventLog {
+                            p1: e.p1.to_string(),
+                            p2: e.p2.to_string(),
+                            p3: e.p3.to_string(),
+                            p4: e.p4.to_string(),
+
+                            p5: String::new(),
+                            p6: String::new(),
+                            p7: String::new(),
+                            p8: String::new(),
+                            p9: String::new(),
+                            p10: String::new(),
+                            p11: String::new(),
+                            block_number: block_number,
+                            block_timestamp: block_timestamp,
+                            event_name: String::from("e5"),
+                            contract_name: String::from("E5"),
+                            addresses: vec![String::new()],
+                            e5: String::from(&e5_info.e5),
+                            tx_hash,
+                        });
+                    },
+                    E5_OLD::E5_OLDEvents::e6(e) => {
+                        all_events.push(EventLog {
+                            p1: e.p1.to_string(),
+                            p2: e.p2.to_string(),
+                            p3: e.p3.to_string(),
+                            p4: e.p4.to_string(),
+
+                            p5: e.p5.to_string(),
+                            p6: e.p6.to_string(),
+                            p7: String::new(),
+                            p8: String::new(),
+                            p9: String::new(),
+                            p10: String::new(),
+                            p11: String::new(),
+                            block_number: block_number,
+                            block_timestamp: block_timestamp,
+                            event_name: String::from("e6"),
+                            contract_name: String::from("E5"),
+                            addresses: vec![String::new()],
+                            e5: String::from(&e5_info.e5),
+                            tx_hash,
+                        });
+                    },
+                    E5_OLD::E5_OLDEvents::e7(e) => {
+                        all_events.push(EventLog {
+                            p1: e.p1.to_string(),
+                            p2: e.p2.to_string(),
+                            p3: e.p3.to_string(),
+                            p4: e.p4.to_string(),
+
+                            p5: String::new(),
+                            p6: String::new(),
+                            p7: String::new(),
+                            p8: String::new(),
+                            p9: String::new(),
+                            p10: String::new(),
+                            p11: String::new(),
+                            block_number: block_number,
+                            block_timestamp: block_timestamp,
+                            event_name: String::from("e7"),
+                            contract_name: String::from("E5"),
+                            addresses: vec![
+                                String::from(e.p5[0].to_string().to_lowercase()),
+                                String::from(e.p5[1].to_string().to_lowercase()),
+                                String::from(e.p5[2].to_string().to_lowercase()),
+                                String::from(e.p5[3].to_string().to_lowercase()),
+                                String::from(e.p5[4].to_string().to_lowercase()),
+                                String::from(e.p5[5].to_string().to_lowercase()),
+                                String::from(e.p5[6].to_string().to_lowercase())
+                            ],
+                            e5: String::from(&e5_info.e5),
+                            tx_hash,
+                        });
+                    },
+                }
+            }
+
+            insert_logs_into_db(&state, &all_events).await?;
+            sleep(Duration::from_millis(2000)).await;
+
+            from_block = to_block + 1;
+        }
+
+        Ok((block_height, new_objects))
+    }
+
+    fn event_name(ev: &E5_OLD::E5_OLDEvents) -> &'static str {
+        match ev {
+            E5_OLD::E5_OLDEvents::e1(_) => "e1",
+            E5_OLD::E5_OLDEvents::e2(_) => "e2",
+            E5_OLD::E5_OLDEvents::e3(_) => "e3",
+            E5_OLD::E5_OLDEvents::e4(_) => "e4",
+            E5_OLD::E5_OLDEvents::e5(_) => "e5",
+            E5_OLD::E5_OLDEvents::e6(_) => "e6",
+            E5_OLD::E5_OLDEvents::e7(_) => "e7",
+        }
+    }
 }
 
 pub mod E52s {
+    use crate::AppState;
     use alloy::{
-        primitives::{U256, address},
-        providers::ProviderBuilder,
-        transports::http::reqwest,
+        // eips::BlockNumberOrTag,
+        primitives::{U256, Address},
+        providers::{Provider, ProviderBuilder},
+        // transports::http::reqwest,
+        rpc::types::{Filter, Log},
+        sol_types::SolEventInterface,
         sol,
     };
+    use crate::blockchain_work::{
+        E5SequencingInfo,
+        E5RPC,
+        AddressRow,
+        EventLog,
+        insert_logs_into_db
+    };
+    use std::{ 
+        sync::Arc, 
+        // time::Duration
+    };
+    use std::{
+        error::Error,
+        str::FromStr
+    };
+    use tokio::time::{
+        sleep, 
+        Duration
+    };
+    type Shared = Arc<AppState>;
 
     sol!(
         #[allow(missing_docs)]
@@ -551,15 +947,230 @@ pub mod E52s {
         E52,
         "abis/E52.json"
     );
+
+
+
+    pub async fn load_newer_event_data(
+        state: &Shared,
+        e5_info: &E5SequencingInfo,
+        rpc: &E5RPC,
+        address_row: &AddressRow,
+        block_height: &u64
+    ) -> Result<(), Box<dyn Error>> {
+        let rpc_url: alloy::transports::http::reqwest::Url = rpc.link.parse()?;
+        let provider = ProviderBuilder::new().connect_http(rpc_url);
+        let contract_address = Address::from_str(&address_row.address)?;
+
+        let mut from_block = match e5_info.current_block {
+            0 => e5_info.first_block,
+            _ => e5_info.current_block,
+        };
+
+        loop{
+            let mut to_block = from_block + e5_info.iteration;
+            if to_block > *block_height {
+                to_block = *block_height;
+            }
+
+            if from_block == to_block {
+                break;
+            }
+
+            let filter = Filter::new()
+                .address(contract_address)
+                .from_block(from_block)
+                .to_block(to_block);
+
+            let logs = provider.get_logs(&filter).await?;
+            let mut events: Vec<(E52::E52Events, Log)> = logs
+            .into_iter()
+            .filter_map(|log| {
+                E52::E52Events::decode_log(&log.inner)
+                    .ok()
+                    .map(|decoded| (decoded.data, log))
+            }).collect();
+
+            events.sort_by_key(|(ev, _)| event_name(ev));
+
+            let mut all_events: Vec<EventLog> = Vec::new();
+
+            for (ev, log) in &events {
+                // let event_name_id = event_name(ev);
+                let block_number = log.block_number.unwrap_or_else(|| { 0 });
+                let block_timestamp = log.block_timestamp.unwrap_or_else(||{ 0 });
+                let tx_hash = log.transaction_hash.map(|h| h.to_string()).unwrap_or_else(||{ String::from("e") });
+                match ev {
+                    E52::E52Events::e1(e) => {
+                        all_events.push(EventLog {
+                            p1: e.p1.to_string(),
+                            p2: e.p2.to_string(),
+                            p3: e.p3.to_string(),
+                            p4: e.p4.to_string(),
+                            p5: e.p5.to_string(),
+                            p6: e.p6.to_string(),
+                            p7: e.p7.to_string(),
+                            p8: e.p8.to_string(),
+
+                            p9: String::new(),
+                            p10: String::new(),
+                            p11: String::new(),
+                            block_number: block_number,
+                            block_timestamp: block_timestamp,
+                            event_name: String::from("e1"),
+                            contract_name: String::from("E52"),
+                            addresses: vec![String::new()],
+                            e5: String::from(&e5_info.e5),
+                            tx_hash,
+                        });
+                    },
+                    E52::E52Events::e2(e) => {
+                        all_events.push(EventLog {
+                            p1: e.p1.to_string(),
+                            p2: e.p2.to_string(),
+                            p3: e.p3.to_string(),
+                            p4: e.p4.to_string(),
+                            p5: e.p5.to_string(),
+                            p6: e.p6.to_string(),
+                            p7: e.p7.to_string(),
+
+                            p8: String::new(),
+                            p9: String::new(),
+                            p10: String::new(),
+                            p11: String::new(),
+                            block_number: block_number,
+                            block_timestamp: block_timestamp,
+                            event_name: String::from("e2"),
+                            contract_name: String::from("E52"),
+                            addresses: vec![String::new()],
+                            e5: String::from(&e5_info.e5),
+                            tx_hash,
+                        });
+                    },
+                    E52::E52Events::e3(e) => {
+                        all_events.push(EventLog {
+                            p1: e.p1.to_string(),
+                            p2: e.p2.to_string(),
+                            p3: e.p3.to_string(),
+                            p4: e.p4.to_string(),
+                            p5: e.p5.to_string(),
+
+                            p6: String::new(),
+                            p7: String::new(),
+                            p8: String::new(),
+                            p9: String::new(),
+                            p10: String::new(),
+                            p11: String::new(),
+                            block_number: block_number,
+                            block_timestamp: block_timestamp,
+                            event_name: String::from("e3"),
+                            contract_name: String::from("E52"),
+                            addresses: vec![String::new()],
+                            e5: String::from(&e5_info.e5),
+                            tx_hash,
+                        });
+                    },
+                    E52::E52Events::e4(e) => {
+                        all_events.push(EventLog {
+                            p1: e.p1.to_string(),
+                            p2: e.p2.to_string(),
+                            p3: e.p3.to_string(),
+                            p4: e.p4.to_string(),
+                            p5: e.p5.to_string(),
+                            p6: e.p6.to_string(),
+                            p7: e.p7.to_string(),
+
+                            p8: String::new(),
+                            p9: String::new(),
+                            p10: String::new(),
+                            p11: String::new(),
+                            block_number: block_number,
+                            block_timestamp: block_timestamp,
+                            event_name: String::from("e4"),
+                            contract_name: String::from("E52"),
+                            addresses: vec![String::new()],
+                            e5: String::from(&e5_info.e5),
+                            tx_hash,
+                        });
+                    },
+                    E52::E52Events::e5(e) => {
+                        all_events.push(EventLog {
+                            p1: e.p1.to_string(),
+                            p2: e.p2.to_string(),
+                            p3: e.p3.to_string(),
+                            p4: e.p4.to_string(),
+
+                            p5: e.p5.to_string(),
+                            p6: e.p6.to_string(),
+                            p7: String::new(),
+                            p8: String::new(),
+                            p9: String::new(),
+                            p10: String::new(),
+                            p11: String::new(),
+                            block_number: block_number,
+                            block_timestamp: block_timestamp,
+                            event_name: String::from("e5"),
+                            contract_name: String::from("E52"),
+                            addresses: vec![String::new()],
+                            e5: String::from(&e5_info.e5),
+                            tx_hash,
+                        });
+                    },
+                }
+            }
+
+            insert_logs_into_db(&state, &all_events).await?;
+            sleep(Duration::from_millis(2000)).await;
+
+            from_block = to_block + 1;
+        }
+
+        Ok(())
+    }
+
+    fn event_name(ev: &E52::E52Events) -> &'static str {
+        match ev {
+            E52::E52Events::e1(_) => "e1",
+            E52::E52Events::e2(_) => "e2",
+            E52::E52Events::e3(_) => "e3",
+            E52::E52Events::e4(_) => "e4",
+            E52::E52Events::e5(_) => "e5"
+        }
+    }
 }
 
 pub mod F5s {
+    use crate::AppState;
     use alloy::{
-        primitives::{U256, address},
-        providers::ProviderBuilder,
-        transports::http::reqwest,
+        // eips::BlockNumberOrTag,
+        primitives::{U256, Address},
+        providers::{Provider, ProviderBuilder},
+        // transports::http::reqwest,
+        rpc::types::{Filter, Log},
+        sol_types::SolEventInterface,
         sol,
     };
+    use crate::blockchain_work::{
+        E5SequencingInfo,
+        E5RPC,
+        AddressRow,
+        EventLog,
+        insert_logs_into_db,
+        E5Object,
+        upsert_e5_objects
+    };
+    use std::{ 
+        sync::Arc, 
+        // time::Duration
+    };
+    use std::{
+        error::Error,
+        str::FromStr
+    };
+    use tokio::time::{
+        sleep, 
+        Duration
+    };
+    type Shared = Arc<AppState>;
 
     sol!(
         #[allow(missing_docs)]
@@ -567,15 +1178,238 @@ pub mod F5s {
         F5,
         "abis/F5.json"
     );
+
+    pub async fn load_newer_event_data(
+        state: &Shared,
+        e5_info: &E5SequencingInfo,
+        rpc: &E5RPC,
+        address_row: &AddressRow,
+        block_height: &u64,
+        updated_objects: &mut Vec<U256>
+    ) -> Result<(), Box<dyn Error>> {
+        let rpc_url: alloy::transports::http::reqwest::Url = rpc.link.parse()?;
+        let provider = ProviderBuilder::new().connect_http(rpc_url);
+        let contract_address = Address::from_str(&address_row.address)?;
+
+        let mut from_block = match e5_info.current_block {
+            0 => e5_info.first_block,
+            _ => e5_info.current_block,
+        };
+        // let mut updated_objects: Vec<U256> = Vec::new();
+
+        loop{
+            let mut to_block = from_block + e5_info.iteration;
+            if to_block > *block_height {
+                to_block = *block_height;
+            }
+
+            if from_block == to_block {
+                break;
+            }
+
+            let filter = Filter::new()
+                .address(contract_address)
+                .from_block(from_block)
+                .to_block(to_block);
+
+            let logs = provider.get_logs(&filter).await?;
+            let mut events: Vec<(F5::F5Events, Log)> = logs
+            .into_iter()
+            .filter_map(|log| {
+                F5::F5Events::decode_log(&log.inner)
+                    .ok()
+                    .map(|decoded| (decoded.data, log))
+            }).collect();
+
+            events.sort_by_key(|(ev, _)| event_name(ev));
+
+            let mut all_events: Vec<EventLog> = Vec::new();
+
+            for (ev, log) in &events {
+                // let event_name_id = event_name(ev);
+                let block_number = log.block_number.unwrap_or_else(|| { 0 });
+                let block_timestamp = log.block_timestamp.unwrap_or_else(||{ 0 });
+                let tx_hash = log.transaction_hash.map(|h| h.to_string()).unwrap_or_else(||{ String::from("e") });
+                match ev {
+                    F5::F5Events::e1(e) => {
+                        all_events.push(EventLog {
+                            p1: e.p1.to_string(),
+                            p2: e.p2.to_string(),
+                            p3: e.p3.to_string(),
+                            p4: e.p4.to_string(),
+                            p5: e.p5.to_string(),
+
+                            p6: String::new(),
+                            p7: String::new(),
+                            p8: String::new(),
+                            p9: String::new(),
+                            p10: String::new(),
+                            p11: String::new(),
+                            block_number: block_number,
+                            block_timestamp: block_timestamp,
+                            event_name: String::from("e1"),
+                            contract_name: String::from("F5"),
+                            addresses: vec![String::new()],
+                            e5: String::from(&e5_info.e5),
+                            tx_hash,
+                        });
+                    },
+                    F5::F5Events::e2(e) => {
+                        all_events.push(EventLog {
+                            p1: e.p1.to_string(),
+                            p2: e.p2.to_string(),
+                            p3: e.p3.to_string(),
+                            p4: e.p4.to_string(),
+                            p5: e.p5.to_string(),
+
+                            p6: String::new(),
+                            p7: String::new(),
+                            p8: String::new(),
+                            p9: String::new(),
+                            p10: String::new(),
+                            p11: String::new(),
+                            block_number: block_number,
+                            block_timestamp: block_timestamp,
+                            event_name: String::from("e2"),
+                            contract_name: String::from("F5"),
+                            addresses: vec![String::new()],
+                            e5: String::from(&e5_info.e5),
+                            tx_hash,
+                        });
+                    },
+                    F5::F5Events::e5(e) => {
+                        all_events.push(EventLog {
+                            p1: e.p1.to_string(),
+                            p2: e.p2.to_string(),
+                            p3: e.p3.to_string(),
+                            p4: e.p4.to_string(),
+                            p5: e.p5.to_string(),
+                            p6: e.p6.to_string(),
+                            p7: e.p7.to_string(),
+
+                            p8: String::new(),
+                            p9: String::new(),
+                            p10: String::new(),
+                            p11: String::new(),
+                            block_number: block_number,
+                            block_timestamp: block_timestamp,
+                            event_name: String::from("e5"),
+                            contract_name: String::from("F5"),
+                            addresses: vec![String::new()],
+                            e5: String::from(&e5_info.e5),
+                            tx_hash,
+                        });
+                        updated_objects.push(e.p1);
+                    },
+                    F5::F5Events::e4(e) => {
+                        all_events.push(EventLog {
+                            p1: e.p1.to_string(),
+                            p2: e.p2.to_string(),
+                            p3: e.p3.to_string(),
+                            p4: e.p4.to_string(),
+                            p5: e.p5.to_string(),
+
+                            p6: String::new(),
+                            p7: String::new(),
+                            p8: String::new(),
+                            p9: String::new(),
+                            p10: String::new(),
+                            p11: String::new(),
+                            block_number: block_number,
+                            block_timestamp: block_timestamp,
+                            event_name: String::from("e4"),
+                            contract_name: String::from("F5"),
+                            addresses: vec![String::new()],
+                            e5: String::from(&e5_info.e5),
+                            tx_hash,
+                        });
+                    },
+                }
+            }
+
+            insert_logs_into_db(&state, &all_events).await?;
+            sleep(Duration::from_millis(2000)).await;
+
+            from_block = to_block + 1;
+        }
+
+        let contract = F5::new(
+            contract_address,
+            &provider,
+        );
+
+        let mut e5_objects_to_update: Vec<E5Object> = Vec::new();
+        if updated_objects.len() > 0 {
+            let subscription_objects = contract.f74(updated_objects.clone()).call().await?;
+            let subscription_objects_as_strings: Vec<Vec<Vec<String>>> = subscription_objects.iter()
+                .map(|a| {
+                    a.iter()
+                        .map(|b| b.iter().map(|v| v.to_string()).collect())
+                        .collect()
+                }).collect();
+            
+            for (i, object_vector, ) in subscription_objects_as_strings.into_iter().enumerate() {
+                let mut item_id = updated_objects[i].to_string();
+                item_id.push_str(&e5_info.e5);
+                let udpated_object = E5Object{
+                    data: object_vector,
+                    object_id: i64::try_from(updated_objects[i])?,
+                    object_e5_id: item_id,
+                    e5: String::from(&e5_info.e5),
+                    is_e_token: false,
+                };
+                e5_objects_to_update.push(udpated_object)
+            }
+
+            upsert_e5_objects(&state, &e5_objects_to_update).await?;
+        }
+
+        Ok(())
+    }
+
+    fn event_name(ev: &F5::F5Events) -> &'static str {
+        match ev {
+            F5::F5Events::e1(_) => "e1",
+            F5::F5Events::e2(_) => "e2",
+            F5::F5Events::e5(_) => "e5",
+            F5::F5Events::e4(_) => "e4",
+        }
+    }
 }
 
 pub mod G5s {
+    use crate::AppState;
     use alloy::{
-        primitives::{U256, address},
-        providers::ProviderBuilder,
-        transports::http::reqwest,
+        // eips::BlockNumberOrTag,
+        primitives::{U256, Address},
+        providers::{Provider, ProviderBuilder},
+        // transports::http::reqwest,
+        rpc::types::{Filter, Log},
+        sol_types::SolEventInterface,
         sol,
     };
+    use crate::blockchain_work::{
+        E5SequencingInfo,
+        E5RPC,
+        AddressRow,
+        EventLog,
+        insert_logs_into_db,
+        E5Object,
+        upsert_e5_objects
+    };
+    use std::{ 
+        sync::Arc, 
+        // time::Duration
+    };
+    use std::{
+        error::Error,
+        str::FromStr
+    };
+    use tokio::time::{
+        sleep, 
+        Duration
+    };
+    type Shared = Arc<AppState>;
 
     sol!(
         #[allow(missing_docs)]
@@ -583,15 +1417,189 @@ pub mod G5s {
         G5,
         "abis/G5.json"
     );
+
+    pub async fn load_newer_event_data(
+        state: &Shared,
+        e5_info: &E5SequencingInfo,
+        rpc: &E5RPC,
+        address_row: &AddressRow,
+        block_height: &u64,
+        updated_objects: &mut Vec<U256>
+    ) -> Result<(), Box<dyn Error>> {
+        let rpc_url: alloy::transports::http::reqwest::Url = rpc.link.parse()?;
+        let provider = ProviderBuilder::new().connect_http(rpc_url);
+        let contract_address = Address::from_str(&address_row.address)?;
+
+        let mut from_block = match e5_info.current_block {
+            0 => e5_info.first_block,
+            _ => e5_info.current_block,
+        };
+        // let mut updated_objects: Vec<U256> = Vec::new();
+
+        loop{
+            let mut to_block = from_block + e5_info.iteration;
+            if to_block > *block_height {
+                to_block = *block_height;
+            }
+
+            if from_block == to_block {
+                break;
+            }
+
+            let filter = Filter::new()
+                .address(contract_address)
+                .from_block(from_block)
+                .to_block(to_block);
+
+            let logs = provider.get_logs(&filter).await?;
+            let mut events: Vec<(G5::G5Events, Log)> = logs
+            .into_iter()
+            .filter_map(|log| {
+                G5::G5Events::decode_log(&log.inner)
+                    .ok()
+                    .map(|decoded| (decoded.data, log))
+            }).collect();
+
+            events.sort_by_key(|(ev, _)| event_name(ev));
+
+            let mut all_events: Vec<EventLog> = Vec::new();
+
+            for (ev, log) in &events {
+                // let event_name_id = event_name(ev);
+                let block_number = log.block_number.unwrap_or_else(|| { 0 });
+                let block_timestamp = log.block_timestamp.unwrap_or_else(||{ 0 });
+                let tx_hash = log.transaction_hash.map(|h| h.to_string()).unwrap_or_else(||{ String::from("e") });
+                match ev {
+                    G5::G5Events::e1(e) => {
+                        all_events.push(EventLog {
+                            p1: e.p1.to_string(),
+                            p2: e.p2.to_string(),
+                            p3: e.p3.to_string(),
+                            p4: e.p4.to_string(),
+                            p5: e.p5.to_string(),
+                            p6: e.p6.to_string(),
+
+                            p7: String::new(),
+                            p8: String::new(),
+                            p9: String::new(),
+                            p10: String::new(),
+                            p11: String::new(),
+                            block_number: block_number,
+                            block_timestamp: block_timestamp,
+                            event_name: String::from("e1"),
+                            contract_name: String::from("G5"),
+                            addresses: vec![String::new()],
+                            e5: String::from(&e5_info.e5),
+                            tx_hash,
+                        });
+                        
+                    },
+                    G5::G5Events::e2(e) => {
+                        all_events.push(EventLog {
+                            p1: e.p1.to_string(),
+                            p2: e.p2.to_string(),
+                            p3: e.p3.to_string(),
+                            p4: e.p4.to_string(),
+                            p5: e.p5.to_string(),
+                            p6: e.p6.to_string(),
+                            p7: e.p7.to_string(),
+
+                            p8: String::new(),
+                            p9: String::new(),
+                            p10: String::new(),
+                            p11: String::new(),
+                            block_number: block_number,
+                            block_timestamp: block_timestamp,
+                            event_name: String::from("e2"),
+                            contract_name: String::from("G5"),
+                            addresses: vec![String::new()],
+                            e5: String::from(&e5_info.e5),
+                            tx_hash,
+                        });
+                        updated_objects.push(e.p1);
+                    },
+                }
+            }
+
+            insert_logs_into_db(&state, &all_events).await?;
+            sleep(Duration::from_millis(2000)).await;
+
+            from_block = to_block + 1;
+        }
+
+        let contract = G5::new(
+            contract_address,
+            &provider,
+        );
+
+        let mut e5_objects_to_update: Vec<E5Object> = Vec::new();
+        if updated_objects.len() > 0 {
+            let contract_or_proposal_objects = contract.f78(updated_objects.clone(), false).call().await?;
+            let contract_or_proposal_objects_as_strings: Vec<Vec<Vec<String>>> = contract_or_proposal_objects.iter()
+                .map(|a| {
+                    a.iter()
+                        .map(|b| b.iter().map(|v| v.to_string()).collect())
+                        .collect()
+                }).collect();
+            
+            for (i, object_vector, ) in contract_or_proposal_objects_as_strings.into_iter().enumerate() {
+                let mut item_id = updated_objects[i].to_string();
+                item_id.push_str(&e5_info.e5);
+                let udpated_object = E5Object{
+                    data: object_vector,
+                    object_id: i64::try_from(updated_objects[i])?,
+                    object_e5_id: item_id,
+                    e5: String::from(&e5_info.e5),
+                    is_e_token: false,
+                };
+                e5_objects_to_update.push(udpated_object)
+            }
+
+            upsert_e5_objects(&state, &e5_objects_to_update).await?;
+        }
+
+        Ok(())
+    }
+
+    fn event_name(ev: &G5::G5Events) -> &'static str {
+        match ev {
+            G5::G5Events::e1(_) => "e1",
+            G5::G5Events::e2(_) => "e2",
+        }
+    }
 }
 
 pub mod G52s {
+    use crate::AppState;
     use alloy::{
-        primitives::{U256, address},
-        providers::ProviderBuilder,
-        transports::http::reqwest,
+        // eips::BlockNumberOrTag,
+        primitives::{U256, Address},
+        providers::{Provider, ProviderBuilder},
+        // transports::http::reqwest,
+        rpc::types::{Filter, Log},
+        sol_types::SolEventInterface,
         sol,
     };
+    use crate::blockchain_work::{
+        E5SequencingInfo,
+        E5RPC,
+        AddressRow,
+        EventLog,
+        insert_logs_into_db
+    };
+    use std::{ 
+        sync::Arc, 
+        // time::Duration
+    };
+    use std::{
+        error::Error,
+        str::FromStr
+    };
+    use tokio::time::{
+        sleep, 
+        Duration
+    };
+    type Shared = Arc<AppState>;
 
     sol!(
         #[allow(missing_docs)]
@@ -599,15 +1607,205 @@ pub mod G52s {
         G52,
         "abis/G52.json"
     );
+
+
+    pub async fn load_newer_event_data(
+        state: &Shared,
+        e5_info: &E5SequencingInfo,
+        rpc: &E5RPC,
+        address_row: &AddressRow,
+        block_height: &u64
+    ) -> Result<(), Box<dyn Error>> {
+        let rpc_url: alloy::transports::http::reqwest::Url = rpc.link.parse()?;
+        let provider = ProviderBuilder::new().connect_http(rpc_url);
+        let contract_address = Address::from_str(&address_row.address)?;
+
+        let mut from_block = match e5_info.current_block {
+            0 => e5_info.first_block,
+            _ => e5_info.current_block,
+        };
+
+        loop{
+            let mut to_block = from_block + e5_info.iteration;
+            if to_block > *block_height {
+                to_block = *block_height;
+            }
+
+            if from_block == to_block {
+                break;
+            }
+
+            let filter = Filter::new()
+                .address(contract_address)
+                .from_block(from_block)
+                .to_block(to_block);
+
+            let logs = provider.get_logs(&filter).await?;
+            let mut events: Vec<(G52::G52Events, Log)> = logs
+            .into_iter()
+            .filter_map(|log| {
+                G52::G52Events::decode_log(&log.inner)
+                    .ok()
+                    .map(|decoded| (decoded.data, log))
+            }).collect();
+
+            events.sort_by_key(|(ev, _)| event_name(ev));
+
+            let mut all_events: Vec<EventLog> = Vec::new();
+
+            for (ev, log) in &events {
+                // let event_name_id = event_name(ev);
+                let block_number = log.block_number.unwrap_or_else(|| { 0 });
+                let block_timestamp = log.block_timestamp.unwrap_or_else(||{ 0 });
+                let tx_hash = log.transaction_hash.map(|h| h.to_string()).unwrap_or_else(||{ String::from("e") });
+                match ev {
+                    G52::G52Events::e1(e) => {
+                        all_events.push(EventLog {
+                            p1: e.p1.to_string(),
+                            p2: e.p2.to_string(),
+                            p3: e.p3.to_string(),
+                            p4: e.p4.to_string(),
+                            p5: e.p5.to_string(),
+                            p6: e.p6.to_string(),
+
+                            p7: String::new(),
+                            p8: String::new(),
+                            p9: String::new(),
+                            p10: String::new(),
+                            p11: String::new(),
+                            block_number: block_number,
+                            block_timestamp: block_timestamp,
+                            event_name: String::from("e1"),
+                            contract_name: String::from("G52"),
+                            addresses: vec![String::new()],
+                            e5: String::from(&e5_info.e5),
+                            tx_hash,
+                        });
+                    },
+                    G52::G52Events::e2(e) => {
+                        all_events.push(EventLog {
+                            p1: e.p1.to_string(),
+                            p2: e.p2.to_string(),
+                            p3: e.p3.to_string(),
+                            p4: e.p4.to_string(),
+                            p5: e.p5.to_string(),
+                            p6: e.p6.to_string(),
+                            p7: e.p7.to_string(),
+
+                            p8: String::new(),
+                            p9: String::new(),
+                            p10: String::new(),
+                            p11: String::new(),
+                            block_number: block_number,
+                            block_timestamp: block_timestamp,
+                            event_name: String::from("e2"),
+                            contract_name: String::from("G52"),
+                            addresses: vec![String::new()],
+                            e5: String::from(&e5_info.e5),
+                            tx_hash,
+                        });
+                    },
+                    G52::G52Events::e3(e) => {
+                        all_events.push(EventLog {
+                            p1: e.p1.to_string(),
+                            p2: e.p2.to_string(),
+                            p3: e.p3.to_string(),
+                            p4: e.p4.to_string(),
+                            p5: String::new(),
+
+                            p6: String::new(),
+                            p7: String::new(),
+                            p8: String::new(),
+                            p9: String::new(),
+                            p10: String::new(),
+                            p11: String::new(),
+                            block_number: block_number,
+                            block_timestamp: block_timestamp,
+                            event_name: String::from("e3"),
+                            contract_name: String::from("G52"),
+                            addresses: vec![String::new()],
+                            e5: String::from(&e5_info.e5),
+                            tx_hash,
+                        });
+                    },
+                    G52::G52Events::archive(e) => {
+                        all_events.push(EventLog {
+                            p1: e.p1.to_string(),
+                            p2: e.p2.to_string(),
+                            p3: e.p3.to_string(),
+                            p4: e.p4.to_string(),
+
+                            p5: String::new(),
+                            p6: String::new(),
+                            p7: String::new(),
+                            p8: String::new(),
+                            p9: String::new(),
+                            p10: String::new(),
+                            p11: String::new(),
+                            block_number: block_number,
+                            block_timestamp: block_timestamp,
+                            event_name: String::from("archive"),
+                            contract_name: String::from("G52"),
+                            addresses: vec![String::new()],
+                            e5: String::from(&e5_info.e5),
+                            tx_hash,
+                        });
+                    },
+                }
+            }
+
+            insert_logs_into_db(&state, &all_events).await?;
+            sleep(Duration::from_millis(2000)).await;
+
+            from_block = to_block + 1;
+        }
+
+        Ok(())
+    }
+
+    fn event_name(ev: &G52::G52Events) -> &'static str {
+        match ev {
+            G52::G52Events::e1(_) => "e1",
+            G52::G52Events::e2(_) => "e2",
+            G52::G52Events::e3(_) => "e3",
+            G52::G52Events::archive(_) => "archive",
+        }
+    }
 }
 
 pub mod H5s {
+    use crate::AppState;
     use alloy::{
-        primitives::{U256, address},
-        providers::ProviderBuilder,
-        transports::http::reqwest,
+        // eips::BlockNumberOrTag,
+        primitives::{U256, Address},
+        providers::{Provider, ProviderBuilder},
+        // transports::http::reqwest,
+        rpc::types::{Filter, Log},
+        sol_types::SolEventInterface,
         sol,
     };
+    use crate::blockchain_work::{
+        E5SequencingInfo,
+        E5RPC,
+        AddressRow,
+        EventLog,
+        insert_logs_into_db,
+        E5Object,
+        upsert_e5_objects
+    };
+    use std::{ 
+        sync::Arc, 
+        // time::Duration
+    };
+    use std::{
+        error::Error,
+        str::FromStr
+    };
+    use tokio::time::{
+        sleep, 
+        Duration
+    };
+    type Shared = Arc<AppState>;
 
     sol!(
         #[allow(missing_docs)]
@@ -615,15 +1813,220 @@ pub mod H5s {
         H5,
         "abis/H5.json"
     );
+
+
+    pub async fn load_newer_event_data(
+        state: &Shared,
+        e5_info: &E5SequencingInfo,
+        rpc: &E5RPC,
+        address_row: &AddressRow,
+        block_height: &u64,
+        updated_objects: &mut Vec<U256>
+    ) -> Result<(), Box<dyn Error>> {
+        let rpc_url: alloy::transports::http::reqwest::Url = rpc.link.parse()?;
+        let provider = ProviderBuilder::new().connect_http(rpc_url);
+        let contract_address = Address::from_str(&address_row.address)?;
+
+        let mut from_block = match e5_info.current_block {
+            0 => e5_info.first_block,
+            _ => e5_info.current_block,
+        };
+        // let mut updated_objects: Vec<U256> = Vec::new();
+
+        loop{
+            let mut to_block = from_block + e5_info.iteration;
+            if to_block > *block_height {
+                to_block = *block_height;
+            }
+
+            if from_block == to_block {
+                break;
+            }
+
+            let filter = Filter::new()
+                .address(contract_address)
+                .from_block(from_block)
+                .to_block(to_block);
+
+            let logs = provider.get_logs(&filter).await?;
+            let mut events: Vec<(H5::H5Events, Log)> = logs
+            .into_iter()
+            .filter_map(|log| {
+                H5::H5Events::decode_log(&log.inner)
+                    .ok()
+                    .map(|decoded| (decoded.data, log))
+            }).collect();
+
+            events.sort_by_key(|(ev, _)| event_name(ev));
+
+            let mut all_events: Vec<EventLog> = Vec::new();
+
+            for (ev, log) in &events {
+                // let event_name_id = event_name(ev);
+                let block_number = log.block_number.unwrap_or_else(|| { 0 });
+                let block_timestamp = log.block_timestamp.unwrap_or_else(||{ 0 });
+                let tx_hash = log.transaction_hash.map(|h| h.to_string()).unwrap_or_else(||{ String::from("e") });
+                match ev {
+                    H5::H5Events::e1(e) => {
+                        all_events.push(EventLog {
+                            p1: e.p1.to_string(),
+                            p2: e.p2.to_string(),
+                            p3: e.p3.to_string(),
+                            p4: e.p4.to_string(),
+                            p5: e.p5.to_string(),
+                            p6: e.p6.to_string(),
+                            p7: e.p7.to_string(),
+                            p8: e.p8.to_string(),
+                            p9: e.p9.to_string(),
+                            p10: e.p10.to_string(),
+
+                            p11: String::new(),
+                            block_number: block_number,
+                            block_timestamp: block_timestamp,
+                            event_name: String::from("e1"),
+                            contract_name: String::from("H5"),
+                            addresses: vec![String::new()],
+                            e5: String::from(&e5_info.e5),
+                            tx_hash,
+                        });
+                    },
+                    H5::H5Events::e2(e) => {
+                        all_events.push(EventLog {
+                            p1: e.p1.to_string(),
+                            p2: e.p2.to_string(),
+                            p3: e.p3.to_string(),
+                            p4: e.p4.to_string(),
+                            p5: e.p5.to_string(),
+
+                            p6: String::new(),
+                            p7: String::new(),
+                            p8: String::new(),
+                            p9: String::new(),
+                            p10: String::new(),
+                            p11: String::new(),
+                            block_number: block_number,
+                            block_timestamp: block_timestamp,
+                            event_name: String::from("e2"),
+                            contract_name: String::from("H5"),
+                            addresses: vec![String::new()],
+                            e5: String::from(&e5_info.e5),
+                            tx_hash,
+                        });
+                    },
+                    H5::H5Events::e3(e) => {
+                        all_events.push(EventLog {
+                            p1: e.p1.to_string(),
+                            p2: e.p2.to_string(),
+                            p3: e.p3.to_string(),
+                            p4: e.p4.to_string(),
+                            p5: e.p5.to_string(),
+                            p6: e.p6.to_string(),
+                            p7: e.p7.to_string(),
+
+                            p8: String::new(),
+                            p9: String::new(),
+                            p10: String::new(),
+                            p11: String::new(),
+                            block_number: block_number,
+                            block_timestamp: block_timestamp,
+                            event_name: String::from("e3"),
+                            contract_name: String::from("H5"),
+                            addresses: vec![String::new()],
+                            e5: String::from(&e5_info.e5),
+                            tx_hash,
+                        });
+                        updated_objects.push(e.p1);
+                    },
+                }
+            }
+
+            insert_logs_into_db(&state, &all_events).await?;
+            sleep(Duration::from_millis(2000)).await;
+
+            from_block = to_block + 1;
+        }
+
+        let contract = H5::new(
+            contract_address,
+            &provider,
+        );
+
+        let mut e5_objects_to_update: Vec<E5Object> = Vec::new();
+        if updated_objects.len() > 0 {
+            let exchange_objects = contract.f86(updated_objects.clone()).call().await?;
+            let exchange_objects_as_strings: Vec<Vec<Vec<String>>> = exchange_objects.iter()
+                .map(|a| {
+                    a.iter()
+                        .map(|b| b.iter().map(|v| v.to_string()).collect())
+                        .collect()
+                }).collect();
+            
+            for (i, object_vector, ) in exchange_objects_as_strings.into_iter().enumerate() {
+                let mut item_id = updated_objects[i].to_string();
+                item_id.push_str(&e5_info.e5);
+                let mut is_e_token = false;
+                if object_vector[3].len() == 1 && 
+                    object_vector[3][0] == "5" && 
+                    object_vector[4][0] == "1" && 
+                    object_vector[5][0] == "0" 
+                {
+                    is_e_token = true
+                }
+                let udpated_object = E5Object{
+                    data: object_vector,
+                    object_id: i64::try_from(updated_objects[i])?,
+                    object_e5_id: item_id,
+                    e5: String::from(&e5_info.e5),
+                    is_e_token,
+                };
+                e5_objects_to_update.push(udpated_object)
+            }
+            upsert_e5_objects(&state, &e5_objects_to_update).await?;
+        }
+
+        Ok(())
+    }
+
+    fn event_name(ev: &H5::H5Events) -> &'static str {
+        match ev {
+            H5::H5Events::e1(_) => "e1",
+            H5::H5Events::e2(_) => "e2",
+            H5::H5Events::e3(_) => "e3",
+        }
+    }
 }
 
 pub mod H52s {
+    use crate::AppState;
     use alloy::{
-        primitives::{U256, address},
-        providers::ProviderBuilder,
-        transports::http::reqwest,
+        // eips::BlockNumberOrTag,
+        primitives::{U256, Address},
+        providers::{Provider, ProviderBuilder},
+        // transports::http::reqwest,
+        rpc::types::{Filter, Log},
+        sol_types::SolEventInterface,
         sol,
     };
+    use crate::blockchain_work::{
+        E5SequencingInfo,
+        E5RPC,
+        AddressRow,
+        EventLog,
+        insert_logs_into_db
+    };
+    use std::{ 
+        sync::Arc, 
+        // time::Duration
+    };
+    use std::{
+        error::Error,
+        str::FromStr
+    };
+    use tokio::time::{
+        sleep, 
+        Duration
+    };
+    type Shared = Arc<AppState>;
 
     sol!(
         #[allow(missing_docs)]
@@ -631,15 +2034,227 @@ pub mod H52s {
         H52,
         "abis/H52_new.json"
     );
+
+
+    pub async fn load_newer_event_data(
+        state: &Shared,
+        e5_info: &E5SequencingInfo,
+        rpc: &E5RPC,
+        address_row: &AddressRow,
+        block_height: &u64
+    ) -> Result<(), Box<dyn Error>> {
+        let rpc_url: alloy::transports::http::reqwest::Url = rpc.link.parse()?;
+        let provider = ProviderBuilder::new().connect_http(rpc_url);
+        let contract_address = Address::from_str(&address_row.address)?;
+
+        let mut from_block = match e5_info.current_block {
+            0 => e5_info.first_block,
+            _ => e5_info.current_block,
+        };
+
+        loop{
+            let mut to_block = from_block + e5_info.iteration;
+            if to_block > *block_height {
+                to_block = *block_height;
+            }
+
+            if from_block == to_block {
+                break;
+            }
+
+            let filter = Filter::new()
+                .address(contract_address)
+                .from_block(from_block)
+                .to_block(to_block);
+
+            let logs = provider.get_logs(&filter).await?;
+            let mut events: Vec<(H52::H52Events, Log)> = logs
+            .into_iter()
+            .filter_map(|log| {
+                H52::H52Events::decode_log(&log.inner)
+                    .ok()
+                    .map(|decoded| (decoded.data, log))
+            }).collect();
+
+            events.sort_by_key(|(ev, _)| event_name(ev));
+
+            let mut all_events: Vec<EventLog> = Vec::new();
+
+            for (ev, log) in &events {
+                // let event_name_id = event_name(ev);
+                let block_number = log.block_number.unwrap_or_else(|| { 0 });
+                let block_timestamp = log.block_timestamp.unwrap_or_else(||{ 0 });
+                let tx_hash = log.transaction_hash.map(|h| h.to_string()).unwrap_or_else(||{ String::from("e") });
+                match ev {
+                    H52::H52Events::e1(e) => {
+                        all_events.push(EventLog {
+                            p1: e.p1.to_string(),
+                            p2: e.p2.to_string(),
+                            p3: e.p3.to_string(),
+                            p4: e.p4.to_string(),
+                            p5: e.p5.to_string(),
+                            p6: e.p6.to_string(),
+                            p7: e.p7.to_string(),
+
+                            p8: String::new(),
+                            p9: String::new(),
+                            p10: String::new(),
+                            p11: String::new(),
+                            block_number: block_number,
+                            block_timestamp: block_timestamp,
+                            event_name: String::from("e1"),
+                            contract_name: String::from("H52"),
+                            addresses: vec![String::new()],
+                            e5: String::from(&e5_info.e5),
+                            tx_hash,
+                        });
+                    },
+                    H52::H52Events::e2(e) => {
+                        all_events.push(EventLog {
+                            p1: e.p1.to_string(),
+                            p2: e.p2.to_string(),
+                            p3: e.p3.to_string(),
+                            p4: e.p4.to_string(),
+                            p5: e.p5.to_string(),
+                            p6: e.p6.to_string(),
+
+                            p7: String::new(),
+                            p8: String::new(),
+                            p9: String::new(),
+                            p10: String::new(),
+                            p11: String::new(),
+                            block_number: block_number,
+                            block_timestamp: block_timestamp,
+                            event_name: String::from("e2"),
+                            contract_name: String::from("H52"),
+                            addresses: vec![String::new()],
+                            e5: String::from(&e5_info.e5),
+                            tx_hash,
+                        });
+                    },
+                    H52::H52Events::e3(e) => {
+                        all_events.push(EventLog {
+                            p1: e.p1.to_string(),
+                            p2: e.p2.to_string(),
+                            p3: e.p3.to_string(),
+                            p4: e.p4.to_string(),
+                            p5: e.p5.to_string(),
+                            p6: e.p6.to_string(),
+                            p7: e.p7.to_string(),
+                            p8: e.p8.to_string(),
+
+                            p9: String::new(),
+                            p10: String::new(),
+                            p11: String::new(),
+                            block_number: block_number,
+                            block_timestamp: block_timestamp,
+                            event_name: String::from("e3"),
+                            contract_name: String::from("H52"),
+                            addresses: vec![String::new()],
+                            e5: String::from(&e5_info.e5),
+                            tx_hash,
+                        });
+                    },
+                    H52::H52Events::e5(e) => {
+                        all_events.push(EventLog {
+                            p1: e.p1.to_string(),
+                            p2: e.p2.to_string(),
+                            p3: e.p3.to_string(),
+                            p4: e.p4.to_string(),
+                            p5: e.p5.to_string(),
+                            p6: e.p6.to_string(),
+                            p7: e.p7.to_string(),
+
+                            p8: String::new(),
+                            p9: String::new(),
+                            p10: String::new(),
+                            p11: String::new(),
+                            block_number: block_number,
+                            block_timestamp: block_timestamp,
+                            event_name: String::from("e5"),
+                            contract_name: String::from("H52"),
+                            addresses: vec![String::new()],
+                            e5: String::from(&e5_info.e5),
+                            tx_hash,
+                        });
+                    },
+                    H52::H52Events::power(e) => {
+                        all_events.push(EventLog {
+                            p1: e.p1.to_string(),
+                            p2: e.p2.to_string(),
+                            p3: e.p3.to_string(),
+                            p4: e.p4.to_string(),
+                            p5: e.p5.to_string(),
+                            p6: e.p6.to_string(),
+                            p7: e.p7.to_string(),
+                            p8: e.p8.to_string(),
+
+                            p9: String::new(),
+                            p10: String::new(),
+                            p11: String::new(),
+                            block_number: block_number,
+                            block_timestamp: block_timestamp,
+                            event_name: String::from("power"),
+                            contract_name: String::from("H52"),
+                            addresses: vec![String::new()],
+                            e5: String::from(&e5_info.e5),
+                            tx_hash,
+                        });
+                    },
+                }
+            }
+
+            insert_logs_into_db(&state, &all_events).await?;
+            sleep(Duration::from_millis(2000)).await;
+
+            from_block = to_block + 1;
+        }
+
+        Ok(())
+    }
+
+    fn event_name(ev: &H52::H52Events) -> &'static str {
+        match ev {
+            H52::H52Events::e1(_) => "e1",
+            H52::H52Events::e2(_) => "e2",
+            H52::H52Events::e3(_) => "e3",
+            H52::H52Events::e5(_) => "e5",
+            H52::H52Events::power(_) => "power"
+        }
+    }
 }
 
 pub mod Old_H52s {
+    use crate::AppState;
     use alloy::{
-        primitives::{U256, address},
-        providers::ProviderBuilder,
-        transports::http::reqwest,
+        // eips::BlockNumberOrTag,
+        primitives::{U256, Address},
+        providers::{Provider, ProviderBuilder},
+        // transports::http::reqwest,
+        rpc::types::{Filter, Log},
+        sol_types::SolEventInterface,
         sol,
     };
+    use crate::blockchain_work::{
+        E5SequencingInfo,
+        E5RPC,
+        AddressRow,
+        EventLog,
+        insert_logs_into_db
+    };
+    use std::{ 
+        sync::Arc, 
+        // time::Duration
+    };
+    use std::{
+        error::Error,
+        str::FromStr
+    };
+    use tokio::time::{
+        sleep, 
+        Duration
+    };
+    type Shared = Arc<AppState>;
 
     sol!(
         #[allow(missing_docs)]
@@ -647,4 +2262,200 @@ pub mod Old_H52s {
         H52_OLD,
         "abis/H52.json"
     );
+
+    pub async fn load_newer_event_data(
+        state: &Shared,
+        e5_info: &E5SequencingInfo,
+        rpc: &E5RPC,
+        address_row: &AddressRow,
+        block_height: &u64
+    ) -> Result<(), Box<dyn Error>> {
+        let rpc_url: alloy::transports::http::reqwest::Url = rpc.link.parse()?;
+        let provider = ProviderBuilder::new().connect_http(rpc_url);
+        let contract_address = Address::from_str(&address_row.address)?;
+
+        let mut from_block = match e5_info.current_block {
+            0 => e5_info.first_block,
+            _ => e5_info.current_block,
+        };
+
+        loop{
+            let mut to_block = from_block + e5_info.iteration;
+            if to_block > *block_height {
+                to_block = *block_height;
+            }
+
+            if from_block == to_block {
+                break;
+            }
+
+            let filter = Filter::new()
+                .address(contract_address)
+                .from_block(from_block)
+                .to_block(to_block);
+
+            let logs = provider.get_logs(&filter).await?;
+            let mut events: Vec<(H52_OLD::H52_OLDEvents, Log)> = logs
+            .into_iter()
+            .filter_map(|log| {
+                H52_OLD::H52_OLDEvents::decode_log(&log.inner)
+                    .ok()
+                    .map(|decoded| (decoded.data, log))
+            }).collect();
+
+            events.sort_by_key(|(ev, _)| event_name(ev));
+
+            let mut all_events: Vec<EventLog> = Vec::new();
+
+            for (ev, log) in &events {
+                // let event_name_id = event_name(ev);
+                let block_number = log.block_number.unwrap_or_else(|| { 0 });
+                let block_timestamp = log.block_timestamp.unwrap_or_else(||{ 0 });
+                let tx_hash = log.transaction_hash.map(|h| h.to_string()).unwrap_or_else(||{ String::from("e") });
+                match ev {
+                    H52_OLD::H52_OLDEvents::e1(e) => {
+                        all_events.push(EventLog {
+                            p1: e.p1.to_string(),
+                            p2: e.p2.to_string(),
+                            p3: e.p3.to_string(),
+                            p4: e.p4.to_string(),
+                            p5: e.p5.to_string(),
+                            p6: e.p6.to_string(),
+                            p7: e.p7.to_string(),
+
+                            p8: String::new(),
+                            p9: String::new(),
+                            p10: String::new(),
+                            p11: String::new(),
+                            block_number: block_number,
+                            block_timestamp: block_timestamp,
+                            event_name: String::from("e1"),
+                            contract_name: String::from("H52"),
+                            addresses: vec![String::new()],
+                            e5: String::from(&e5_info.e5),
+                            tx_hash,
+                        });
+                    },
+                    H52_OLD::H52_OLDEvents::e2(e) => {
+                        all_events.push(EventLog {
+                            p1: e.p1.to_string(),
+                            p2: e.p2.to_string(),
+                            p3: e.p3.to_string(),
+                            p4: e.p4.to_string(),
+                            p5: e.p5.to_string(),
+                            p6: String::new(),
+
+                            p7: String::new(),
+                            p8: String::new(),
+                            p9: String::new(),
+                            p10: String::new(),
+                            p11: String::new(),
+                            block_number: block_number,
+                            block_timestamp: block_timestamp,
+                            event_name: String::from("e2"),
+                            contract_name: String::from("H52"),
+                            addresses: vec![String::new()],
+                            e5: String::from(&e5_info.e5),
+                            tx_hash,
+                        });
+                    },
+                    H52_OLD::H52_OLDEvents::e3(e) => {
+                        all_events.push(EventLog {
+                            p1: e.p1.to_string(),
+                            p2: e.p2.to_string(),
+                            p3: e.p3.to_string(),
+                            p4: e.p4.to_string(),
+                            p5: e.p5.to_string(),
+                            p6: e.p6.to_string(),
+                            p7: e.p7.to_string(),
+                            p8: e.p8.to_string(),
+
+                            p9: String::new(),
+                            p10: String::new(),
+                            p11: String::new(),
+                            block_number: block_number,
+                            block_timestamp: block_timestamp,
+                            event_name: String::from("e3"),
+                            contract_name: String::from("H52"),
+                            addresses: vec![String::new()],
+                            e5: String::from(&e5_info.e5),
+                            tx_hash,
+                        });
+                    },
+                    H52_OLD::H52_OLDEvents::e5(e) => {
+                        all_events.push(EventLog {
+                            p1: e.p1.to_string(),
+                            p2: e.p2.to_string(),
+                            p3: e.p3.to_string(),
+                            p4: e.p4.to_string(),
+                            p5: e.p5.to_string(),
+                            p6: e.p6.to_string(),
+                            p7: String::new(),
+
+                            p8: String::new(),
+                            p9: String::new(),
+                            p10: String::new(),
+                            p11: String::new(),
+                            block_number: block_number,
+                            block_timestamp: block_timestamp,
+                            event_name: String::from("e5"),
+                            contract_name: String::from("H52"),
+                            addresses: vec![String::new()],
+                            e5: String::from(&e5_info.e5),
+                            tx_hash,
+                        });
+                    },
+                    H52_OLD::H52_OLDEvents::power(e) => {
+                        all_events.push(EventLog {
+                            p1: e.p1.to_string(),
+                            p2: e.p2.to_string(),
+                            p3: e.p3.to_string(),
+                            p4: e.p4.to_string(),
+                            p5: e.p5.to_string(),
+                            p6: e.p6.to_string(),
+                            p7: e.p7.to_string(),
+                            p8: e.p8.to_string(),
+                            
+                            p9: String::new(),
+                            p10: String::new(),
+                            p11: String::new(),
+                            block_number: block_number,
+                            block_timestamp: block_timestamp,
+                            event_name: String::from("power"),
+                            contract_name: String::from("H52"),
+                            addresses: vec![String::new()],
+                            e5: String::from(&e5_info.e5),
+                            tx_hash,
+                        });
+                    },
+                }
+            }
+
+            insert_logs_into_db(&state, &all_events).await?;
+            sleep(Duration::from_millis(2000)).await;
+
+            from_block = to_block + 1;
+        }
+
+        Ok(())
+    }
+
+    fn event_name(ev: &H52_OLD::H52_OLDEvents) -> &'static str {
+        match ev {
+            H52_OLD::H52_OLDEvents::e1(_) => "e1",
+            H52_OLD::H52_OLDEvents::e2(_) => "e2",
+            H52_OLD::H52_OLDEvents::e3(_) => "e3",
+            H52_OLD::H52_OLDEvents::e5(_) => "e5",
+            H52_OLD::H52_OLDEvents::power(_) => "power"
+        }
+    }
 }
+
+
+
+
+
+
+
+
+

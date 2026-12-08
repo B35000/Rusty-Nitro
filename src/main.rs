@@ -77,6 +77,7 @@ pub struct AppState {
     seen: Arc<Mutex<Cache<String,()>>>,
     peers: Arc<Mutex<RwLock<HashMap<String, Client>>>>,
     db: SqlitePool,
+    beacon_indexer: String,
 }
 
 type Shared = Arc<AppState>;
@@ -203,6 +204,7 @@ async fn load_backup() -> Result<AppState, Box<dyn std::error::Error>> {
         seen: Arc::new(Mutex::new(seen)),
         peers: Arc::new(Mutex::new(RwLock::new(HashMap::new()))),
         db,
+        beacon_indexer: String::from("https://server.twentythreeinreverse.com"),
     };
     
     Ok(state)

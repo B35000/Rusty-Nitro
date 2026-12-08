@@ -33,7 +33,7 @@ pub async fn load_all_e5_events(state: &Shared) -> Result<(), Box<dyn Error>> {
     for e5_info in available_e5s_sequencing_info {
         let e5_rpcs = get_e5_rpcs(state, &e5_info.e5).await?;
         let e5_addresses = get_e5_addresses(&state, &e5_info.e5).await?;
-        let rpc_to_use = get_working_e5_rpc_to_use(&e5_rpcs).await;
+        let rpc_to_use = E5s::get_working_e5_rpc_to_use(&e5_rpcs, &e5_addresses[0]).await?;
         sleep(Duration::from_millis(2000)).await;
         let block_height: u64;
         let mut new_objects: Vec<Vec<U256>>;
@@ -57,7 +57,7 @@ pub async fn load_all_e5_events(state: &Shared) -> Result<(), Box<dyn Error>> {
         G52s::load_newer_event_data(&state, &e5_info, &rpc_to_use, &e5_addresses[4], &block_height).await?;
         sleep(Duration::from_millis(2000)).await;
 
-        H5s::load_newer_event_data(&state, &e5_info, &rpc_to_use, &e5_addresses[5], &block_height ,&mut new_objects[1/* new_exchanges */]).await?;
+        H5s::load_newer_event_data(&state, &e5_info, &rpc_to_use, &e5_addresses[5], &block_height ,&mut new_objects[1/* new_exchanges */], &e5_addresses[6]).await?;
         sleep(Duration::from_millis(2000)).await;
 
         if e5_info.e5 == "E25" {
@@ -99,7 +99,9 @@ async fn set_e5_addresses(
 }
 
 
-#[derive(sqlx::FromRow)]
+
+
+#[derive(sqlx::FromRow, Clone)]
 pub struct AddressRow {
     e5: String,
     position: i64,
@@ -120,7 +122,7 @@ async fn get_e5_addresses(
     Ok(rows)
 }
 
-#[derive(sqlx::FromRow)]
+#[derive(sqlx::FromRow, Clone)]
 pub struct E5RPC {
     e5: String,
     position: i64,
@@ -142,7 +144,10 @@ async fn get_e5_rpcs(
 }
 
 
-#[derive(sqlx::FromRow)]
+
+
+
+#[derive(sqlx::FromRow, Clone)]
 pub struct E5SequencingInfo {
     e5: String,
     first_block: u64,
@@ -164,7 +169,6 @@ async fn get_e5_sequencing_info(
     Ok(rows)
 }
 
-
 async fn get_all_e5s_sequencing_info(
     state: &Shared, 
 ) -> Result<Vec<E5SequencingInfo>, sqlx::Error> {
@@ -178,12 +182,7 @@ async fn get_all_e5s_sequencing_info(
 }
 
 
-async fn get_working_e5_rpc_to_use(
-    rpcs: &Vec<E5RPC>
-) -> &E5RPC {
-    //should check which one works before performing work
-    &rpcs[0]
-}
+
 
 #[derive(Debug, Clone, sqlx::FromRow)]
 pub struct EventLog {
@@ -257,6 +256,7 @@ pub async fn insert_logs_into_db(
 
 
 
+
 #[derive(Debug, Clone, sqlx::FromRow)]
 pub struct E5Object {
     #[sqlx(json)]
@@ -265,9 +265,11 @@ pub struct E5Object {
     pub object_e5_id: String,
     pub e5: String,
     pub is_e_token: bool,
+    pub spend_balance: String,
+    pub object_type: i64,
 }
 
-pub async fn upsert_e5_objects(
+pub async fn insert_e5_objects(
     state: &Shared,
     objects: &[E5Object],
 ) -> Result<u64, sqlx::Error> {
@@ -280,14 +282,16 @@ pub async fn upsert_e5_objects(
 
     for chunk in objects.chunks(900) {
         let mut qb: QueryBuilder<Sqlite> =
-            QueryBuilder::new("INSERT INTO e5_objects (object_id, object_e5_id, data, e5, is_e_token) ");
+            QueryBuilder::new("INSERT INTO e5_objects (object_id, object_e5_id, data, e5, is_e_token, spend_balance, object_type) ");
 
         qb.push_values(chunk, |mut b, o| {
             b.push_bind(o.object_id)
             .push_bind(&o.object_e5_id)
             .push_bind(Json(&o.data))
             .push_bind(&o.e5)
-            .push_bind(o.is_e_token);
+            .push_bind(o.is_e_token)
+            .push_bind(&o.spend_balance)
+            .push_bind(o.object_type);
         });
 
         qb.push(
@@ -300,6 +304,163 @@ pub async fn upsert_e5_objects(
 
     tx.commit().await?;
     Ok(changed)
+}
+
+
+
+
+#[derive(Debug, Clone, sqlx::FromRow)]
+pub struct Account {
+    pub address: String,
+    pub account_id: i64,
+    pub e5: String,
+    pub withdraw_balance: String,
+    pub last_transaction_block: i64,
+    pub last_transaction_time: i64,
+    pub entered_contracts_count: i64,
+    pub transaction_count_data: i64
+}
+
+pub async fn insert_e5_accounts(
+    state: &Shared,
+    objects: &[Account],
+) -> Result<u64, sqlx::Error> {
+    if objects.is_empty() {
+        return Ok(0);
+    }
+
+    let mut tx = state.db.begin().await?;
+    let mut changed = 0u64;
+
+    for chunk in objects.chunks(900) {
+        let mut qb: QueryBuilder<Sqlite> =
+            QueryBuilder::new("INSERT INTO accounts (address, account_id, e5, withdraw_balance, last_transaction_block, last_transaction_time, entered_contracts_count, transaction_count_data) ");
+
+        qb.push_values(chunk, |mut b, o| {
+            b.push_bind(&o.address)
+            .push_bind(o.account_id)
+            .push_bind(&o.e5)
+            .push_bind(&o.withdraw_balance)
+            .push_bind(o.last_transaction_block)
+            .push_bind(o.last_transaction_time)
+            .push_bind(o.entered_contracts_count)
+            .push_bind(o.transaction_count_data);
+        });
+
+        qb.push(
+            " ON CONFLICT(e5, account_id) DO UPDATE SET entry_value = excluded.entry_value",
+        );
+
+        changed += qb.build().execute(&mut *tx).await?.rows_affected();
+    }
+
+    tx.commit().await?;
+    Ok(changed)
+}
+
+
+
+
+#[derive(Debug, Clone, sqlx::FromRow)]
+pub struct BootEntry {
+    pub e5: String,
+    pub entry_id: String,
+    pub entry_value: String
+}
+
+pub async fn insert_boot_entry(
+    state: &Shared,
+    objects: &[BootEntry],
+) -> Result<u64, sqlx::Error> {
+    if objects.is_empty() {
+        return Ok(0);
+    }
+
+    let mut tx = state.db.begin().await?;
+    let mut changed = 0u64;
+
+    for chunk in objects.chunks(900) {
+        let mut qb: QueryBuilder<Sqlite> =
+            QueryBuilder::new("INSERT INTO boot_data (e5, entry_id, entry_value) ");
+
+        qb.push_values(chunk, |mut b, o| {
+            b.push_bind(&o.e5)
+            .push_bind(&o.entry_id)
+            .push_bind(&o.entry_value);
+        });
+
+        qb.push(
+            " ON CONFLICT(e5, entry_id) DO UPDATE SET entry_value = excluded.entry_value",
+        );
+
+        changed += qb.build().execute(&mut *tx).await?.rows_affected();
+    }
+
+    tx.commit().await?;
+    Ok(changed)
+}
+
+
+
+
+
+#[derive(Debug, Clone, sqlx::FromRow)]
+pub struct IndexerLinks {
+    pub e5: String,
+    pub indexer_id: String,
+    pub indexer_owner: String,
+    pub indexer_link: String
+}
+
+pub async fn upsert_indexer_links(
+    state: &Shared,
+    links: &[IndexerLinks],
+) -> Result<u64, sqlx::Error> {
+    if links.is_empty() {
+        return Ok(0);
+    }
+
+    let mut tx = state.db.begin().await?;
+    let mut changed = 0u64;
+
+    // 4 binds per row, so 5,000 rows = 20,000 binds (limit is 32,766)
+    for chunk in links.chunks(5_000) {
+        let mut qb: QueryBuilder<Sqlite> = QueryBuilder::new(
+            "INSERT INTO indexer_links (e5, indexer_id, indexer_owner, indexer_link) ",
+        );
+
+        qb.push_values(chunk, |mut b, l| {
+            b.push_bind(&l.e5)
+                .push_bind(&l.indexer_id)
+                .push_bind(&l.indexer_owner)
+                .push_bind(&l.indexer_link);
+        });
+
+        qb.push(
+            " ON CONFLICT(e5, indexer_id) DO UPDATE SET \
+             indexer_owner = excluded.indexer_owner, \
+             indexer_link = excluded.indexer_link",
+        );
+
+        changed += qb.build().execute(&mut *tx).await?.rows_affected();
+    }
+
+    tx.commit().await?;
+    Ok(changed)
+}
+
+pub async fn get_nitro_link_from_e5_id(
+    state: &Shared, 
+    e5_id: &str
+) -> Result<Vec<IndexerLinks>, sqlx::Error> {
+    let mut tx = state.db.begin().await?;
+
+    let rows: Vec<IndexerLinks> = sqlx::query_as("SELECT * FROM indexer_links WHERE indexer_id = ?")
+        .bind(e5_id)
+        .fetch_all(&mut *tx)
+        .await?;
+
+    Ok(rows)
 }
 
 
@@ -328,19 +489,23 @@ pub mod E5s {
         E5RPC,
         AddressRow,
         EventLog,
-        insert_logs_into_db
+        insert_logs_into_db,
+        Account,
+        insert_e5_accounts,
+        BootEntry,
+        insert_boot_entry
     };
     use std::{ 
         sync::Arc, 
-        // time::Duration
-    };
-    use std::{
+        collections::HashMap,
         error::Error,
         str::FromStr
+        // time::Duration
     };
     use tokio::time::{
         sleep, 
-        Duration
+        Duration,
+        timeout
     };
     type Shared = Arc<AppState>;
 
@@ -351,6 +516,29 @@ pub mod E5s {
         "abis/E5_new.json"
     );
 
+    pub async fn get_working_e5_rpc_to_use<'a>(
+        rpcs: &'a Vec<E5RPC>,
+        address_row: &AddressRow,
+    ) ->  Result<&'a E5RPC, Box<dyn Error>> {
+        let contract_address = Address::from_str(&address_row.address)?;
+        for rpc in rpcs {
+            let Ok(url) = rpc.link.parse::<alloy::transports::http::reqwest::Url>() else {
+                continue; // bad URL, try the next RPC
+            };
+            let provider = ProviderBuilder::new().connect_http(url);
+            let Ok(Ok(_height)) = timeout(Duration::from_secs(5), provider.get_block_number()).await
+            else {
+                continue;
+            };
+
+            match timeout(Duration::from_secs(5), provider.get_code_at(contract_address)).await {
+                Ok(Ok(code)) if !code.is_empty() => return Ok(rpc),
+                _ => continue,
+            }
+        }
+
+        Ok(&rpcs[0])
+    }
 
     pub async fn load_newer_event_data(
         state: &Shared,
@@ -374,6 +562,13 @@ pub mod E5s {
         let block_height = contract.f147(U256::from(3/* get_block_number */)).call().await?;
         let block_height = u64::try_from(block_height)?;
         let mut new_objects: Vec<Vec<U256>> = vec![Vec::new(), Vec::new(), Vec::new()];
+        new_objects[0/* new_contracts */].push(U256::from(2/* main_contract */));
+        new_objects[1/* new_exchanges */].push(U256::from(3/* end_exchange */));
+        new_objects[1/* new_exchanges */].push(U256::from(5/* spend_exchange */));
+        let mut accounts: Vec<U256> = Vec::new();
+        let mut addresses: Vec<String> = Vec::new();
+        let mut object_types: HashMap<i64, String> = HashMap::new();
+
         loop{
             let mut to_block = from_block + e5_info.iteration;
             if to_block > block_height {
@@ -399,7 +594,6 @@ pub mod E5s {
             }).collect();
 
             events.sort_by_key(|(ev, _)| event_name(ev));
-
             let mut all_events: Vec<EventLog> = Vec::new();
 
             for (ev, log) in &events {
@@ -508,6 +702,8 @@ pub mod E5s {
                             e5: String::from(&e5_info.e5),
                             tx_hash,
                         });
+                        accounts.push(e.p1);
+                        addresses.push(e.p2.to_string());
                     },
                     E5::E5Events::e5(e) => {
                         all_events.push(EventLog {
@@ -595,6 +791,49 @@ pub mod E5s {
             from_block = to_block + 1;
         }
 
+        if accounts.len() > 0 {
+            let withdraw_balance = contract.f167(
+                accounts.clone(), 
+                vec![], 
+                U256::from(1)
+            ).call().await?;
+            let basic_transaction_data = contract.f287(accounts.clone()).call().await?;
+            let transaction_data = basic_transaction_data.v1;
+            let mut updated_accounts: Vec<Account> = Vec::new();
+
+            for (i, account) in accounts.into_iter().enumerate() {
+                updated_accounts.push(Account{
+                    e5: String::from(&e5_info.e5),
+                    address: addresses[i].clone(),
+                    account_id: i64::try_from(account)?,
+                    withdraw_balance: withdraw_balance[i].to_string(),
+                    last_transaction_block: i64::try_from(transaction_data[i][0])?,
+                    last_transaction_time: i64::try_from(transaction_data[i][1])?,
+                    entered_contracts_count: i64::try_from(transaction_data[i][2])?,
+                    transaction_count_data: i64::try_from(transaction_data[i][3])?
+                })
+            }
+
+            insert_e5_accounts(&state, &updated_accounts).await?;
+        }
+
+        let e5_balance = contract.f147(U256::from(1/* e5_balance */)).call().await?;
+        let transaction_height = contract.f147(U256::from(6/* e5_height */)).call().await?;
+        
+        let mut boot_entry_items: Vec<BootEntry> = Vec::new();
+        boot_entry_items.push(BootEntry{
+            e5: String::from(&e5_info.e5),
+            entry_id: String::from("e5_balance"),
+            entry_value: e5_balance.to_string(),
+        });
+        boot_entry_items.push(BootEntry{
+            e5: String::from(&e5_info.e5),
+            entry_id: String::from("transaction_height"),
+            entry_value: transaction_height.to_string(),
+        });
+
+        insert_boot_entry(&state, &boot_entry_items).await?;
+
         Ok((block_height, new_objects))
     }
 
@@ -627,7 +866,9 @@ pub mod Old_E5s {
         E5RPC,
         AddressRow,
         EventLog,
-        insert_logs_into_db
+        insert_logs_into_db,
+        Account,
+        insert_e5_accounts
     };
     use std::{ 
         sync::Arc, 
@@ -672,6 +913,11 @@ pub mod Old_E5s {
         let block_height = contract.f147(U256::from(3/* get_block_number */)).call().await?;
         let block_height = u64::try_from(block_height)?;
         let mut new_objects: Vec<Vec<U256>> = vec![Vec::new(), Vec::new(), Vec::new()];
+        new_objects[0/* new_contracts */].push(U256::from(2/* main_contract */));
+        new_objects[1/* new_exchanges */].push(U256::from(3/* end_exchange */));
+        new_objects[1/* new_exchanges */].push(U256::from(5/* spend_exchange */));
+        let mut accounts: Vec<U256> = Vec::new();
+        let mut addresses: Vec<String> = Vec::new();
         loop{
             let mut to_block = from_block + e5_info.iteration;
             if to_block > block_height {
@@ -806,6 +1052,8 @@ pub mod Old_E5s {
                             e5: String::from(&e5_info.e5),
                             tx_hash,
                         });
+                        accounts.push(e.p1);
+                        addresses.push(e.p2.to_string());
                     },
                     E5_OLD::E5_OLDEvents::e5(e) => {
                         all_events.push(EventLog {
@@ -893,6 +1141,31 @@ pub mod Old_E5s {
             from_block = to_block + 1;
         }
 
+        if accounts.len() > 0 {
+            let withdraw_balance = contract.f167(
+                accounts.clone(), 
+                vec![], 
+                U256::from(1)
+            ).call().await?;
+            let transaction_data = contract.f287(accounts.clone()).call().await?;
+            let mut updated_accounts: Vec<Account> = Vec::new();
+
+            for (i, account) in accounts.into_iter().enumerate() {
+                updated_accounts.push(Account{
+                    e5: String::from(&e5_info.e5),
+                    address: addresses[i].clone(),
+                    account_id: i64::try_from(account)?,
+                    withdraw_balance: withdraw_balance[i].to_string(),
+                    last_transaction_block: i64::try_from(transaction_data[i][0])?,
+                    last_transaction_time: i64::try_from(transaction_data[i][1])?,
+                    entered_contracts_count: i64::try_from(transaction_data[i][2])?,
+                    transaction_count_data: i64::try_from(transaction_data[i][3])?
+                })
+            }
+
+            insert_e5_accounts(&state, &updated_accounts).await?;
+        }
+
         Ok((block_height, new_objects))
     }
 
@@ -912,23 +1185,24 @@ pub mod Old_E5s {
 pub mod E52s {
     use crate::AppState;
     use alloy::{
-        // eips::BlockNumberOrTag,
-        primitives::{U256, Address},
-        providers::{Provider, ProviderBuilder},
-        // transports::http::reqwest,
-        rpc::types::{Filter, Log},
+        primitives::{Address, U256,}, 
+        providers::{Provider, ProviderBuilder}, 
+        rpc::types::{Filter, Log}, 
+        sol, 
         sol_types::SolEventInterface,
-        sol,
     };
     use crate::blockchain_work::{
         E5SequencingInfo,
         E5RPC,
         AddressRow,
         EventLog,
-        insert_logs_into_db
+        insert_logs_into_db,
+        IndexerLinks,
+        upsert_indexer_links
     };
     use std::{ 
         sync::Arc, 
+        collections::HashMap
         // time::Duration
     };
     use std::{
@@ -966,6 +1240,8 @@ pub mod E52s {
             _ => e5_info.current_block,
         };
 
+        let mut registered_nitro_links: HashMap<String, String> = HashMap::new();
+        let mut registered_nitro_links_authors: HashMap<String, String> = HashMap::new();
         loop{
             let mut to_block = from_block + e5_info.iteration;
             if to_block > *block_height {
@@ -1091,6 +1367,21 @@ pub mod E52s {
                             e5: String::from(&e5_info.e5),
                             tx_hash,
                         });
+                        if e.p3 == U256::from(400) {
+                            let mut id = e.p1.to_string();
+                            let object_data = &e.p4;
+                            let author = e.p2.to_string();
+                            id.push_str(&e5_info.e5);
+
+                            if registered_nitro_links.contains_key(&id) {
+                                if author == registered_nitro_links_authors.get(&id).unwrap_or(&id).as_str() {
+                                    registered_nitro_links.insert(id, String::from(object_data));
+                                }
+                            }else{
+                                registered_nitro_links.insert(id.clone(), String::from(object_data));
+                                registered_nitro_links_authors.insert(id, author);
+                            }
+                        }
                     },
                     E52::E52Events::e5(e) => {
                         all_events.push(EventLog {
@@ -1124,6 +1415,21 @@ pub mod E52s {
             from_block = to_block + 1;
         }
 
+        let indexer_links: Vec<IndexerLinks> = registered_nitro_links
+            .into_iter()
+            .map(|(id, link)| IndexerLinks {
+                e5: String::from(&e5_info.e5),
+                indexer_owner: String::from(registered_nitro_links_authors.get(&id).unwrap_or(&id)),
+                indexer_id: id,
+                indexer_link: link,
+            })
+            .collect();
+
+        if indexer_links.len() > 0 {
+            upsert_indexer_links(&state, &indexer_links).await?;
+        }
+
+
         Ok(())
     }
 
@@ -1156,7 +1462,7 @@ pub mod F5s {
         EventLog,
         insert_logs_into_db,
         E5Object,
-        upsert_e5_objects
+        insert_e5_objects
     };
     use std::{ 
         sync::Arc, 
@@ -1357,11 +1663,13 @@ pub mod F5s {
                     object_e5_id: item_id,
                     e5: String::from(&e5_info.e5),
                     is_e_token: false,
+                    spend_balance: String::from("0"),
+                    object_type: 33
                 };
                 e5_objects_to_update.push(udpated_object)
             }
 
-            upsert_e5_objects(&state, &e5_objects_to_update).await?;
+            insert_e5_objects(&state, &e5_objects_to_update).await?;
         }
 
         Ok(())
@@ -1395,7 +1703,7 @@ pub mod G5s {
         EventLog,
         insert_logs_into_db,
         E5Object,
-        upsert_e5_objects
+        insert_e5_objects
     };
     use std::{ 
         sync::Arc, 
@@ -1403,7 +1711,8 @@ pub mod G5s {
     };
     use std::{
         error::Error,
-        str::FromStr
+        str::FromStr,
+        collections::HashMap,
     };
     use tokio::time::{
         sleep, 
@@ -1435,7 +1744,7 @@ pub mod G5s {
             _ => e5_info.current_block,
         };
         // let mut updated_objects: Vec<U256> = Vec::new();
-
+        let mut proposals: HashMap<String, bool> = HashMap::new();
         loop{
             let mut to_block = from_block + e5_info.iteration;
             if to_block > *block_height {
@@ -1492,7 +1801,7 @@ pub mod G5s {
                             e5: String::from(&e5_info.e5),
                             tx_hash,
                         });
-                        
+                        proposals.insert(e.p2.to_string(), true);
                     },
                     G5::G5Events::e2(e) => {
                         all_events.push(EventLog {
@@ -1534,7 +1843,7 @@ pub mod G5s {
 
         let mut e5_objects_to_update: Vec<E5Object> = Vec::new();
         if updated_objects.len() > 0 {
-            let contract_or_proposal_objects = contract.f78(updated_objects.clone(), false).call().await?;
+            let contract_or_proposal_objects = contract.f78(updated_objects.clone(), true).call().await?;
             let contract_or_proposal_objects_as_strings: Vec<Vec<Vec<String>>> = contract_or_proposal_objects.iter()
                 .map(|a| {
                     a.iter()
@@ -1545,17 +1854,24 @@ pub mod G5s {
             for (i, object_vector, ) in contract_or_proposal_objects_as_strings.into_iter().enumerate() {
                 let mut item_id = updated_objects[i].to_string();
                 item_id.push_str(&e5_info.e5);
+                let object_id = i64::try_from(updated_objects[i])?;
+                let mut object_type = 30_i64;
+                if proposals.contains_key(&object_id.to_string()) {
+                    object_type =  32_i64;
+                }
                 let udpated_object = E5Object{
                     data: object_vector,
-                    object_id: i64::try_from(updated_objects[i])?,
+                    object_id,
                     object_e5_id: item_id,
                     e5: String::from(&e5_info.e5),
                     is_e_token: false,
+                    spend_balance: String::from("0"),
+                    object_type
                 };
                 e5_objects_to_update.push(udpated_object)
             }
 
-            upsert_e5_objects(&state, &e5_objects_to_update).await?;
+            insert_e5_objects(&state, &e5_objects_to_update).await?;
         }
 
         Ok(())
@@ -1774,7 +2090,7 @@ pub mod G52s {
 }
 
 pub mod H5s {
-    use crate::AppState;
+    use crate::{AppState, blockchain_work::H52s::H52};
     use alloy::{
         // eips::BlockNumberOrTag,
         primitives::{U256, Address},
@@ -1791,7 +2107,8 @@ pub mod H5s {
         EventLog,
         insert_logs_into_db,
         E5Object,
-        upsert_e5_objects
+        insert_e5_objects,
+        H52s
     };
     use std::{ 
         sync::Arc, 
@@ -1821,7 +2138,8 @@ pub mod H5s {
         rpc: &E5RPC,
         address_row: &AddressRow,
         block_height: &u64,
-        updated_objects: &mut Vec<U256>
+        updated_objects: &mut Vec<U256>,
+        h52_address: &AddressRow,
     ) -> Result<(), Box<dyn Error>> {
         let rpc_url: alloy::transports::http::reqwest::Url = rpc.link.parse()?;
         let provider = ProviderBuilder::new().connect_http(rpc_url);
@@ -1954,12 +2272,16 @@ pub mod H5s {
         let mut e5_objects_to_update: Vec<E5Object> = Vec::new();
         if updated_objects.len() > 0 {
             let exchange_objects = contract.f86(updated_objects.clone()).call().await?;
+            let exchange_spend_balances = H52s::fetch_account_spend_balances(rpc, h52_address, updated_objects.clone()).await?;
+
             let exchange_objects_as_strings: Vec<Vec<Vec<String>>> = exchange_objects.iter()
                 .map(|a| {
                     a.iter()
                         .map(|b| b.iter().map(|v| v.to_string()).collect())
                         .collect()
                 }).collect();
+            
+            let exchange_spend_balances_as_strings: Vec<String> = exchange_spend_balances.iter().map(|v| v.to_string()).collect();
             
             for (i, object_vector, ) in exchange_objects_as_strings.into_iter().enumerate() {
                 let mut item_id = updated_objects[i].to_string();
@@ -1978,10 +2300,12 @@ pub mod H5s {
                     object_e5_id: item_id,
                     e5: String::from(&e5_info.e5),
                     is_e_token,
+                    spend_balance: String::from(&exchange_spend_balances_as_strings[i]),
+                    object_type: 31_i64,
                 };
                 e5_objects_to_update.push(udpated_object)
             }
-            upsert_e5_objects(&state, &e5_objects_to_update).await?;
+            insert_e5_objects(&state, &e5_objects_to_update).await?;
         }
 
         Ok(())
@@ -2012,7 +2336,9 @@ pub mod H52s {
         E5RPC,
         AddressRow,
         EventLog,
-        insert_logs_into_db
+        insert_logs_into_db,
+        BootEntry,
+        insert_boot_entry
     };
     use std::{ 
         sync::Arc, 
@@ -2034,6 +2360,31 @@ pub mod H52s {
         H52,
         "abis/H52_new.json"
     );
+
+    pub async fn fetch_account_spend_balances(
+        rpc: &E5RPC,
+        h52_address: &AddressRow,
+        accounts: Vec<U256>
+    ) -> Result<Vec<U256>, Box<dyn Error>> {
+        let rpc_url: alloy::transports::http::reqwest::Url = rpc.link.parse()?;
+        let provider = ProviderBuilder::new().connect_http(rpc_url);
+        let contract_address = Address::from_str(&h52_address.address)?;
+
+        let contract = H52::new(
+            contract_address,
+            &provider,
+        );
+
+        let balances = contract.f270(
+            vec![U256::from(5)], 
+            vec![accounts], 
+            vec![U256::from(5)], 
+            U256::from(1), 
+            U256::from(0)
+        ).call().await?;
+
+        Ok(balances[0].clone())
+    }
 
 
     pub async fn load_newer_event_data(
@@ -2210,6 +2561,36 @@ pub mod H52s {
             from_block = to_block + 1;
         }
 
+        let contract = H52::new(
+            contract_address,
+            &provider,
+        );
+
+        let exchange_ids: Vec<U256> = vec![U256::from(3), U256::from(5), U256::from(3)];
+        let e5_account_ids: Vec<U256> = vec![U256::from(2), U256::from(2), U256::from(0)];
+        let depths: Vec<U256> = vec![U256::from(0), U256::from(0), U256::from(0)];
+
+        let token_balances = contract.f140(exchange_ids, e5_account_ids, depths, U256::from(1/* e5_balance */)).call().await?;
+
+        let mut boot_entry_items: Vec<BootEntry> = Vec::new();
+        boot_entry_items.push(BootEntry{
+            e5: String::from(&e5_info.e5),
+            entry_id: String::from("end_balance_of_E5"),
+            entry_value: token_balances[0].to_string(),
+        });
+        boot_entry_items.push(BootEntry{
+            e5: String::from(&e5_info.e5),
+            entry_id: String::from("spend_balance_of_E5"),
+            entry_value: token_balances[1].to_string(),
+        });
+        boot_entry_items.push(BootEntry{
+            e5: String::from(&e5_info.e5),
+            entry_id: String::from("end_balance_of_burn_account"),
+            entry_value: token_balances[2].to_string(),
+        });
+
+        insert_boot_entry(&state, &boot_entry_items).await?;
+
         Ok(())
     }
 
@@ -2240,7 +2621,9 @@ pub mod Old_H52s {
         E5RPC,
         AddressRow,
         EventLog,
-        insert_logs_into_db
+        insert_logs_into_db,
+        BootEntry,
+        insert_boot_entry
     };
     use std::{ 
         sync::Arc, 
@@ -2262,6 +2645,7 @@ pub mod Old_H52s {
         H52_OLD,
         "abis/H52.json"
     );
+
 
     pub async fn load_newer_event_data(
         state: &Shared,
@@ -2436,6 +2820,36 @@ pub mod Old_H52s {
 
             from_block = to_block + 1;
         }
+
+        let contract = H52_OLD::new(
+            contract_address,
+            &provider,
+        );
+
+        let exchange_ids: Vec<U256> = vec![U256::from(3), U256::from(5), U256::from(3)];
+        let e5_account_ids: Vec<U256> = vec![U256::from(2), U256::from(2), U256::from(0)];
+        let depths: Vec<U256> = vec![U256::from(0), U256::from(0), U256::from(0)];
+
+        let token_balances = contract.f140(exchange_ids, e5_account_ids, depths, U256::from(1/* e5_balance */)).call().await?;
+
+        let mut boot_entry_items: Vec<BootEntry> = Vec::new();
+        boot_entry_items.push(BootEntry{
+            e5: String::from(&e5_info.e5),
+            entry_id: String::from("end_balance_of_E5"),
+            entry_value: token_balances[0].to_string(),
+        });
+        boot_entry_items.push(BootEntry{
+            e5: String::from(&e5_info.e5),
+            entry_id: String::from("spend_balance_of_E5"),
+            entry_value: token_balances[1].to_string(),
+        });
+        boot_entry_items.push(BootEntry{
+            e5: String::from(&e5_info.e5),
+            entry_id: String::from("end_balance_of_burn_account"),
+            entry_value: token_balances[2].to_string(),
+        });
+
+        insert_boot_entry(&state, &boot_entry_items).await?;
 
         Ok(())
     }

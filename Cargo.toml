@@ -17,3 +17,5 @@ moka = { version = "0.12", features = ["sync"] }
 tokio-cron-scheduler = { version = "0.15.1", features = ["signal"] }
 alloy = { version = "2.7.0", features = ["full"] }
 sqlx = { version = "0.9.1", features = ["runtime-tokio", "sqlite", "migrate", "json"] }
+reqwest = { version = "0.13.5", features = ["json", "query"] }
+base64 = "0.23.1"

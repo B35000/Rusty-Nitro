@@ -7,7 +7,8 @@ use alloy::{
 };
 use std::{ 
     sync::Arc, 
-    // time::Duration
+    collections::HashMap,
+    time::Duration
 };
 use std::error::Error;
 // use sqlx::sqlite::{
@@ -15,13 +16,21 @@ use std::error::Error;
 //     SqliteJournalMode, 
 //     SqlitePoolOptions
 // };
-use sqlx::{QueryBuilder, Sqlite};
-use sqlx::types::Json;
-use tokio::time::{
-    sleep, 
-    Duration
+use sqlx::{
+    QueryBuilder, 
+    Sqlite,
+    types::Json
 };
-// use sqlx::SqlitePool;
+use tokio::time::{
+    sleep,
+};
+use serde::Deserialize;
+use serde_json::Value;
+use reqwest::Client;
+use base64::{
+    engine::general_purpose::STANDARD, 
+    Engine as _
+};
 
 
 
@@ -37,6 +46,7 @@ pub async fn load_all_e5_events(state: &Shared) -> Result<(), Box<dyn Error>> {
         sleep(Duration::from_millis(2000)).await;
         let block_height: u64;
         let mut new_objects: Vec<Vec<U256>>;
+        let mut all_new_hashes: Vec<EcidObject> = Vec::new();
 
         if e5_info.e5 == "E25" {
             (block_height, new_objects) = Old_E5s::load_newer_event_data(&state, &e5_info, &rpc_to_use, &e5_addresses[0]).await?;
@@ -45,7 +55,7 @@ pub async fn load_all_e5_events(state: &Shared) -> Result<(), Box<dyn Error>> {
         }
         sleep(Duration::from_millis(2000)).await;
         
-        E52s::load_newer_event_data(&state, &e5_info, &rpc_to_use, &e5_addresses[1], &block_height).await?;
+        let (mut cid_to_target_pointer, mut target_to_internal_id_pointer) = E52s::load_newer_event_data(&state, &e5_info, &rpc_to_use, &e5_addresses[1], &block_height, &mut all_new_hashes).await?;
         sleep(Duration::from_millis(2000)).await;
         
         F5s::load_newer_event_data(&state, &e5_info, &rpc_to_use, &e5_addresses[2], &block_height, &mut new_objects[2/* new_subscriptions */]).await?;
@@ -61,14 +71,14 @@ pub async fn load_all_e5_events(state: &Shared) -> Result<(), Box<dyn Error>> {
         sleep(Duration::from_millis(2000)).await;
 
         if e5_info.e5 == "E25" {
-            Old_H52s::load_newer_event_data(&state, &e5_info, &rpc_to_use, &e5_addresses[6], &block_height).await?;
+            Old_H52s::load_newer_event_data(&state, &e5_info, &rpc_to_use, &e5_addresses[6], &block_height, &mut all_new_hashes).await?;
             sleep(Duration::from_millis(2000)).await;
         }else{
-            H52s::load_newer_event_data(&state, &e5_info, &rpc_to_use, &e5_addresses[6], &block_height).await?;
+            H52s::load_newer_event_data(&state, &e5_info, &rpc_to_use, &e5_addresses[6], &block_height, &mut all_new_hashes).await?;
             sleep(Duration::from_millis(2000)).await;
         }
         
-
+        fetch_and_store_ecid_hash_data(state, &all_new_hashes, &mut cid_to_target_pointer, &mut target_to_internal_id_pointer, &e5_info.e5).await?;
     }
 
     Ok(())
@@ -464,6 +474,507 @@ pub async fn get_nitro_link_from_e5_id(
 }
 
 
+#[derive(Debug, Clone, sqlx::FromRow)]
+pub struct EcidObject {
+    pub cid: String,
+    pub internal_id: String,
+    pub option: String,
+    pub full: String,
+    pub e5_id: String,
+    pub nitro_cid: String,
+}
+
+pub fn get_ecid_obj(
+    ecid: &str
+) -> Result<EcidObject, String> {
+    if !ecid.contains('.') {
+        return Ok(EcidObject {
+            cid: ecid.to_string(),
+            internal_id: String::new(),
+            option: String::new(),
+            full: ecid.to_string(),
+            e5_id: String::new(),
+            nitro_cid: String::new(),
+        });
+    }
+
+    let mut parts = ecid.splitn(2, '.');
+
+    let option = parts.next().unwrap_or("");
+    let cid = parts.next()
+        .ok_or("Invalid ECID: missing CID")?;
+
+    let mut cid_parts = cid.splitn(2, '_');
+
+    let id = cid_parts.next().unwrap_or("").to_string();
+    let internal_id = cid_parts.next().unwrap_or("").to_string();
+
+    let (e5_id, nitro_cid) = if option == "ni" {
+        let mut nitro_parts = id.splitn(2, '-');
+
+        let e5_id = nitro_parts.next().unwrap_or("");
+        let nitro_cid = nitro_parts.next()
+            .ok_or("Invalid NI ECID: missing Nitro CID")?;
+
+        (e5_id.to_string(), nitro_cid.to_string())
+    } else {
+        (String::new(), String::new())
+    };
+
+    Ok(EcidObject {
+        cid: id,
+        internal_id,
+        option: option.to_string(),
+        full: ecid.to_string(),
+        e5_id,
+        nitro_cid,
+    })
+}
+
+
+#[derive(Clone, Deserialize)]
+pub struct RunData {
+    pub tags: HashMap<String, ContainerDataTagEntry>,
+    pub ciphertext: String,
+    #[serde(default)]
+    pub c: bool,
+    #[serde(default)]
+    pub a: bool,
+}
+
+#[derive(Clone, Deserialize)]
+pub enum ContainerDataTagEntry {
+    /* normal run objects */
+    Elements(Vec<String>),
+    Type(String),
+    Lan(String),
+    State(String),
+    Countries(Vec<String>),
+    ObligationData(ObligationData),
+
+    /* obligation records */
+    Tags(Vec<String>),
+    Time(i64),
+    E5ID(String),
+    E5(String),
+    Amount(Vec<PriceAmount>),
+    Sender(i64),
+    Identifier(String),
+    RecipientAccount(String),
+    Obligations(HashMap<String, String>),
+    WebappUpdateObject(WebappUpdate)
+}
+
+#[derive(Clone, Deserialize)]
+pub struct WebappUpdate {
+    pub reference_link: String,
+    pub version_text: String,
+}
+
+#[derive(Clone, Deserialize)]
+pub struct PriceAmount{
+    pub id: String,
+    pub amount: String,
+}
+
+#[derive(Clone, Deserialize)]
+pub struct ObligationData {
+    pub data: Vec<ObligationPromiseData>,
+    pub sender: i64,
+    pub e5: String,
+    pub data_to_be_signed: String,
+    pub signature_object: String,
+    pub time: i64,
+}
+
+#[derive(Clone, Deserialize)]
+pub struct ObligationPromiseData{
+    pub id: String,
+    pub hard_id: String,
+    pub city: String,
+    pub region: String,
+    pub identifier: String,
+    pub confirm_transfers: bool,
+    pub obligation_fulfiller: String,
+    pub obligation_fulfiller_address: String,
+    pub promises: HashMap<String, ObligationPromise>
+}
+
+#[derive(Clone, Deserialize)]
+pub struct ObligationPromise{
+    pub proportions: Vec<String>,
+    pub transfers: Vec<ObligationTransfers>,
+    pub progressive_proportions: HashMap<i64, HashMap<String, String>>,
+}
+
+#[derive(Clone, Deserialize)]
+pub struct ObligationTransfers{
+    pub exchange: String,
+    pub amount: String
+}
+
+
+pub async fn fetch_and_store_ecid_hash_data(
+    state: &Shared,
+    all_new_hashes: &Vec<EcidObject>,
+    cid_to_target_pointer: &mut HashMap<String, Vec<i64>>,
+    target_to_internal_id_pointer: &mut HashMap<i64, String>,
+    e5: &str,
+) -> Result<(), Box<dyn Error>> {
+    // let mut old_ipfs_links: Vec<&EcidObject> = Vec::new();
+    // let mut old_nftstorage_links: Vec<&EcidObject> = Vec::new();
+    // let mut arweave_links: Vec<&EcidObject> = Vec::new();
+    // let mut nitro_links: Vec<&EcidObject> = Vec::new();
+    
+    for ecid_obj in all_new_hashes.into_iter() {
+        let object_ids = cid_to_target_pointer.entry(ecid_obj.cid.clone()).or_insert_with(Vec::new);
+        // if ecid_obj.option == "in" {
+        //     // old_ipfs_links.push(ecid_obj);
+        //     load_old_infura_ecid_data(ecid_obj, state).await?;
+        // }
+        // else if ecid_obj.option == "nf" {
+        //     // old_nftstorage_links.push(ecid_obj);
+        //     load_old_nft_ecid_data(ecid_obj, state).await?;
+        // }
+        if ecid_obj.option == "ni" {
+            // nitro_links.push(ecid_obj);
+            load_nitro_ecid_data(ecid_obj, state, object_ids, target_to_internal_id_pointer, e5).await?;
+        }
+        else if ecid_obj.option == "ar" {
+            // arweave_links.push(ecid_obj);
+            load_arweave_ecid_data(ecid_obj, state, object_ids, target_to_internal_id_pointer, e5).await?;
+        }
+    }
+
+    Ok(())
+}
+
+// async fn load_old_infura_ecid_data(
+//     ecid_obj: &EcidObject,
+//     state: &Shared,
+// ) -> Result<(), Box<dyn Error>> {
+
+//     Ok(())
+// }
+
+// async fn load_old_nft_ecid_data(
+//     ecid_obj: &EcidObject,
+//     state: &Shared,
+// ) -> Result<(), Box<dyn Error>> {
+    
+//     Ok(())
+// }
+
+async fn load_nitro_ecid_data(
+    ecid_obj: &EcidObject,
+    state: &Shared,
+    object_ids: &Vec<i64>,
+    target_to_internal_id_pointer: &mut HashMap<i64, String>,
+    e5: &str,
+) -> Result<(), Box<dyn Error>> {
+    if cid_already_stored(state, &ecid_obj.nitro_cid).await? {
+        println!("cid already exists...");
+        return Ok(());
+    }
+    let nitro_cid = ecid_obj.nitro_cid.clone();
+    let e5_id = ecid_obj.e5_id.clone();
+    let indexer_links: Vec<IndexerLinks> = get_nitro_link_from_e5_id(state, &e5_id).await?;
+
+    let nitro_url = indexer_links[0].indexer_link.clone();
+    sleep(Duration::from_millis(1100)).await;
+
+    let arg_string = serde_json::json!({ "hashes": [nitro_cid] }).to_string();
+    let body: Value = state
+        .http
+        .get(format!("{nitro_url}/data/e"))
+        .query(&[("arg_string", arg_string)])
+        .send()
+        .await?
+        .json::<Value>()
+        .await?;
+
+    
+    let Some(cid_data) = body["data"][nitro_cid].as_str() else {
+        let nitro_cid = ecid_obj.nitro_cid.clone();
+        return Err(format!("no data returned for {nitro_cid}").into());
+    };
+
+    let nitro_cid = ecid_obj.nitro_cid.clone();
+    match attempt_parsing(cid_data) {
+        Some(run_data) => {
+            store_run_data(state, &ecid_obj.nitro_cid, cid_data, &run_data).await?;
+            record_object_trends(state, &ecid_obj, object_ids, &run_data, target_to_internal_id_pointer, e5).await?;
+        },
+        None => println!("could not parse {nitro_cid}"),
+    }
+
+    Ok(())
+}
+
+async fn load_arweave_ecid_data(
+    ecid_obj: &EcidObject,
+    state: &Shared,
+    object_ids: &Vec<i64>,
+    target_to_internal_id_pointer: &mut HashMap<i64, String>,
+    e5: &str,
+) -> Result<(), Box<dyn Error>> {
+    if cid_already_stored(state, &ecid_obj.cid).await? {
+        println!("cid already exists...");
+        return Ok(());
+    }
+    let id = ecid_obj.cid.clone();
+    let decoded = String::from_utf8(STANDARD.decode(id)?)?;
+
+    let body: String = state
+        .http
+        .get(format!("https://arweave.net/{decoded}"))
+        .send()
+        .await?
+        .text()
+        .await?;
+
+    let id = ecid_obj.cid.clone();
+    match attempt_parsing(&body) {
+        Some(run_data) => {
+            store_run_data(state, &ecid_obj.cid, &body, &run_data).await?;
+            record_object_trends(state, &ecid_obj, object_ids, &run_data, target_to_internal_id_pointer, e5).await?;
+        },
+        None => println!("could not parse {id}"),
+    }
+
+    Ok(())
+}
+
+
+
+
+fn as_i64(v: &Value) -> Option<i64> {
+    v.as_i64().or_else(|| v.as_str()?.parse().ok()) // accepts 5 or "5"
+}
+
+fn as_string(v: &Value) -> Option<String> {
+    match v {
+        Value::String(s) => Some(s.clone()),
+        Value::Number(n) => Some(n.to_string()),
+        _ => None,
+    }
+}
+
+fn from_val<T: serde::de::DeserializeOwned>(v: &Value) -> Option<T> {
+    serde_json::from_value(v.clone()).ok()
+}
+
+fn parse_tag_entry(key: &str, v: &Value) -> Option<ContainerDataTagEntry> {
+    use ContainerDataTagEntry as T;
+    // replace these keys with the real ones your JS uses
+    Some(match key {
+        /* normal run objects */
+        "elements" => T::Elements(from_val(v)?),
+        "type" => T::Type(as_string(v)?),
+        "lan" => T::Lan(as_string(v)?),
+        "state" => T::State(as_string(v)?),
+        "countries" => T::Countries(from_val(v)?),
+        "obligation_data" => T::ObligationData(from_val(v)?),
+
+        /* obligation records */
+        "tags" => T::Tags(from_val(v)?),
+        "time" => T::Time(as_i64(v)?),
+        "e5_id" => T::E5ID(as_string(v)?),
+        "e5" => T::E5(as_string(v)?),
+        "amount" => T::Amount(from_val(v)?),
+        "sender" => T::Sender(as_i64(v)?),
+        "identifier" => T::Identifier(as_string(v)?),
+        "recipient_account" => T::RecipientAccount(as_string(v)?),
+        "obligations" => T::Obligations(
+            v.as_object()?
+                .iter()
+                .filter_map(|(k, o)| Some((k.clone(), as_string(o)?)))
+                .collect(),
+        ),
+        "webapp_update" => T::WebappUpdateObject(from_val(v)?),
+        _ => return None, // unknown key: skip it
+    })
+}
+
+pub fn attempt_parsing(data: &str) -> Option<RunData> {
+    let root: Value = serde_json::from_str(data).ok()?;
+    let obj = root.as_object()?;
+
+    let tags = obj
+        .get("tags")
+        .and_then(Value::as_object)
+        .map(|m| {
+            m.iter()
+                .filter_map(|(k, v)| Some((k.clone(), parse_tag_entry(k, v)?)))
+                .collect()
+        })
+        .unwrap_or_default();
+
+    Some(RunData {
+        tags,
+        ciphertext: obj.get("ciphertext").and_then(as_string).unwrap_or_default(),
+        c: obj.get("c").and_then(Value::as_bool).unwrap_or(false),
+        a: obj.get("a").and_then(Value::as_bool).unwrap_or(false),
+    })
+}
+
+
+
+async fn cid_already_stored(
+    state: &Shared, 
+    cid: &str
+) -> Result<bool, sqlx::Error> {
+    let found: Option<i64> = sqlx::query_scalar("SELECT 1 FROM ecid_data WHERE cid = ?")
+        .bind(cid)
+        .fetch_optional(&state.db)
+        .await?;
+    Ok(found.is_some())
+}
+
+async fn store_run_data(
+    state: &Shared,
+    cid: &str,
+    raw: &str,
+    run_data: &RunData,
+) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "INSERT INTO ecid_data (cid, raw) VALUES (?, ?)
+         ON CONFLICT(cid) DO NOTHING",
+    )
+    .bind(cid)
+    .bind(raw)
+    .execute(&state.db)
+    .await?;
+
+    Ok(())
+}
+
+
+
+
+#[derive(Debug, Clone, sqlx::FromRow)]
+pub struct Trend {
+    pub trend_type: String,
+    pub item_type: String,
+    pub language: String,
+    pub tag: String,
+    pub state: String,
+    pub object_id: i64,
+    pub e5: String
+}
+
+async fn record_object_trends(
+    state: &Shared,
+    ecid_obj: &EcidObject,
+    object_ids: &Vec<i64>,
+    run_data: &RunData,
+    target_to_internal_id_pointer: &mut HashMap<i64, String>,
+    e5: &str,
+) -> Result<(), sqlx::Error> {
+
+    for object_id in object_ids {
+        let internal_id = match target_to_internal_id_pointer.get(object_id) {
+            Some(internal) => internal,
+            None => continue,
+        };
+
+        let container_data_registry = match run_data.tags.get(internal_id) {
+            Some(entry) => entry,
+            None => continue,
+        };
+
+        let tags = match container_data_registry {
+            ContainerDataTagEntry::Elements(elements) => elements,
+            _ => continue,
+        };
+
+        let location_state = match container_data_registry {
+            ContainerDataTagEntry::State(location_state) => location_state,
+            _ => continue,
+        };
+
+        let item_type = match container_data_registry {
+            ContainerDataTagEntry::Type(item_type) => item_type,
+            _ => continue,
+        };
+
+        let language = match container_data_registry {
+            ContainerDataTagEntry::Lan(language) => language,
+            _ => continue,
+        };
+
+        let mut trends: Vec<Trend> = Vec::new();
+        for tag in tags {
+            let trend = Trend {
+                trend_type: String::from("uploads"),
+                item_type: String::from(item_type),
+                language: String::from(language),
+                tag: String::from(tag),
+                state: String::from(location_state),
+                object_id: *object_id,
+                e5: String::from(e5),
+            };
+            trends.push(trend)
+        }
+
+        store_trend_data(state, &trends).await?;
+    }
+
+    Ok(())
+}
+
+async fn store_trend_data(
+    state: &Shared,
+    trends: &[Trend]
+) -> Result<u64, sqlx::Error> {
+    if trends.is_empty() {
+        return Ok(0);
+    }
+
+    let mut tx = state.db.begin().await?;
+    let mut changed = 0u64;
+
+    // 4 binds per row, so 5,000 rows = 20,000 binds (limit is 32,766)
+    for chunk in trends.chunks(5_000) {
+        let mut qb: QueryBuilder<Sqlite> = QueryBuilder::new(
+            "INSERT INTO trend_data (e5, trend_type, item_type, language, tag, state, object_id) ",
+        );
+
+        qb.push_values(chunk, |mut b, l| {
+            b.push_bind(&l.e5)
+            .push_bind(&l.trend_type)
+            .push_bind(&l.item_type)
+            .push_bind(&l.language)
+            .push_bind(&l.tag)
+            .push_bind(&l.state)
+            .push_bind(&l.object_id);
+        });
+
+        changed += qb.build().execute(&mut *tx).await?.rows_affected();
+    }
+
+    tx.commit().await?;
+    Ok(changed)
+}
+
+pub async fn object_ids_for_tag(
+    state: &Shared,
+    e5: &str,
+    tag: &str,
+) -> Result<Vec<u64>, sqlx::Error> {
+    let ids: Vec<i64> = sqlx::query_scalar(
+        "SELECT object_id FROM trend_data WHERE e5 = ? AND tag = ? ORDER BY object_id",
+    )
+    .bind(e5)
+    .bind(tag)
+    .fetch_all(&state.db)
+    .await?;
+
+    Ok(ids.into_iter().map(|i| i as u64).collect())
+}
+
+
+
 
 
 
@@ -495,7 +1006,7 @@ pub mod E5s {
         BootEntry,
         insert_boot_entry
     };
-    use std::{ 
+    use std::{
         sync::Arc, 
         collections::HashMap,
         error::Error,
@@ -567,7 +1078,7 @@ pub mod E5s {
         new_objects[1/* new_exchanges */].push(U256::from(5/* spend_exchange */));
         let mut accounts: Vec<U256> = Vec::new();
         let mut addresses: Vec<String> = Vec::new();
-        let mut object_types: HashMap<i64, String> = HashMap::new();
+        let object_types: HashMap<i64, String> = HashMap::new();
 
         loop{
             let mut to_block = from_block + e5_info.iteration;
@@ -1198,7 +1709,9 @@ pub mod E52s {
         EventLog,
         insert_logs_into_db,
         IndexerLinks,
-        upsert_indexer_links
+        upsert_indexer_links,
+        EcidObject,
+        get_ecid_obj
     };
     use std::{ 
         sync::Arc, 
@@ -1229,8 +1742,9 @@ pub mod E52s {
         e5_info: &E5SequencingInfo,
         rpc: &E5RPC,
         address_row: &AddressRow,
-        block_height: &u64
-    ) -> Result<(), Box<dyn Error>> {
+        block_height: &u64,
+        all_new_hashes: &mut Vec<EcidObject>,
+    ) -> Result<(HashMap<String, Vec<i64>>, HashMap<i64, String>), Box<dyn Error>> {
         let rpc_url: alloy::transports::http::reqwest::Url = rpc.link.parse()?;
         let provider = ProviderBuilder::new().connect_http(rpc_url);
         let contract_address = Address::from_str(&address_row.address)?;
@@ -1242,6 +1756,8 @@ pub mod E52s {
 
         let mut registered_nitro_links: HashMap<String, String> = HashMap::new();
         let mut registered_nitro_links_authors: HashMap<String, String> = HashMap::new();
+        let mut cid_to_target_pointer: HashMap<String, Vec<i64>> = HashMap::new();
+        let mut target_to_internal_id_pointer: HashMap<i64, String> = HashMap::new();
         loop{
             let mut to_block = from_block + e5_info.iteration;
             if to_block > *block_height {
@@ -1269,7 +1785,6 @@ pub mod E52s {
             events.sort_by_key(|(ev, _)| event_name(ev));
 
             let mut all_events: Vec<EventLog> = Vec::new();
-
             for (ev, log) in &events {
                 // let event_name_id = event_name(ev);
                 let block_number = log.block_number.unwrap_or_else(|| { 0 });
@@ -1382,6 +1897,14 @@ pub mod E52s {
                                 registered_nitro_links_authors.insert(id, author);
                             }
                         }
+                        match get_ecid_obj(&e.p4) {
+                            Ok(obj) => {
+                                all_new_hashes.push(obj);
+                            },
+                            Err(e) => {
+                                println!("Invalid ECID: {}", e);
+                            }
+                        };
                     },
                     E52::E52Events::e5(e) => {
                         all_events.push(EventLog {
@@ -1405,6 +1928,18 @@ pub mod E52s {
                             e5: String::from(&e5_info.e5),
                             tx_hash,
                         });
+                        match get_ecid_obj(&e.p4) {
+                            Ok(obj) => {
+                                all_new_hashes.push(obj.clone());
+                                let object_id = i64::try_from(e.p1)?;
+                                let array_item = cid_to_target_pointer.entry(obj.cid).or_insert_with(Vec::new);
+                                array_item.push(object_id);
+                                target_to_internal_id_pointer.insert(object_id, obj.internal_id);
+                            },
+                            Err(e) => {
+                                println!("Invalid ECID: {}", e);
+                            }
+                        };
                     },
                 }
             }
@@ -1430,7 +1965,7 @@ pub mod E52s {
         }
 
 
-        Ok(())
+        Ok((cid_to_target_pointer, target_to_internal_id_pointer))
     }
 
     fn event_name(ev: &E52::E52Events) -> &'static str {
@@ -2338,7 +2873,9 @@ pub mod H52s {
         EventLog,
         insert_logs_into_db,
         BootEntry,
-        insert_boot_entry
+        insert_boot_entry,
+        EcidObject,
+        get_ecid_obj
     };
     use std::{ 
         sync::Arc, 
@@ -2386,13 +2923,13 @@ pub mod H52s {
         Ok(balances[0].clone())
     }
 
-
     pub async fn load_newer_event_data(
         state: &Shared,
         e5_info: &E5SequencingInfo,
         rpc: &E5RPC,
         address_row: &AddressRow,
-        block_height: &u64
+        block_height: &u64,
+        all_new_hashes: &mut Vec<EcidObject>,
     ) -> Result<(), Box<dyn Error>> {
         let rpc_url: alloy::transports::http::reqwest::Url = rpc.link.parse()?;
         let provider = ProviderBuilder::new().connect_http(rpc_url);
@@ -2528,6 +3065,14 @@ pub mod H52s {
                             e5: String::from(&e5_info.e5),
                             tx_hash,
                         });
+                        match get_ecid_obj(&e.p4) {
+                            Ok(obj) => {
+                                all_new_hashes.push(obj);
+                            },
+                            Err(e) => {
+                                println!("Invalid ECID: {}", e);
+                            }
+                        };
                     },
                     H52::H52Events::power(e) => {
                         all_events.push(EventLog {
@@ -2623,7 +3168,9 @@ pub mod Old_H52s {
         EventLog,
         insert_logs_into_db,
         BootEntry,
-        insert_boot_entry
+        insert_boot_entry,
+        EcidObject,
+        get_ecid_obj
     };
     use std::{ 
         sync::Arc, 
@@ -2652,7 +3199,8 @@ pub mod Old_H52s {
         e5_info: &E5SequencingInfo,
         rpc: &E5RPC,
         address_row: &AddressRow,
-        block_height: &u64
+        block_height: &u64,
+        all_new_hashes: &mut Vec<EcidObject>,
     ) -> Result<(), Box<dyn Error>> {
         let rpc_url: alloy::transports::http::reqwest::Url = rpc.link.parse()?;
         let provider = ProviderBuilder::new().connect_http(rpc_url);
@@ -2788,6 +3336,14 @@ pub mod Old_H52s {
                             e5: String::from(&e5_info.e5),
                             tx_hash,
                         });
+                        match get_ecid_obj(&e.p4) {
+                            Ok(obj) => {
+                                all_new_hashes.push(obj);
+                            },
+                            Err(e) => {
+                                println!("Invalid ECID: {}", e);
+                            }
+                        };
                     },
                     H52_OLD::H52_OLDEvents::power(e) => {
                         all_events.push(EventLog {

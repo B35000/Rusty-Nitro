@@ -11,6 +11,7 @@ use std::{
     time::Duration,
     error
 };
+use alloy::transports::http::reqwest::RequestBuilder;
 use axum::{
     extract::{Path, State as AxumState}, 
     routing::{get, post}, 
@@ -38,6 +39,7 @@ use sqlx::sqlite::{
     SqlitePoolOptions
 };
 use sqlx::SqlitePool;
+use reqwest;
 
 
 
@@ -78,6 +80,7 @@ pub struct AppState {
     peers: Arc<Mutex<RwLock<HashMap<String, Client>>>>,
     db: SqlitePool,
     beacon_indexer: String,
+    http: reqwest::Client
 }
 
 type Shared = Arc<AppState>;
@@ -205,6 +208,7 @@ async fn load_backup() -> Result<AppState, Box<dyn std::error::Error>> {
         peers: Arc::new(Mutex::new(RwLock::new(HashMap::new()))),
         db,
         beacon_indexer: String::from("https://server.twentythreeinreverse.com"),
+        http: reqwest::Client::new(),
     };
     
     Ok(state)

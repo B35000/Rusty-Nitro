@@ -9,3 +9,5 @@ CREATE TABLE IF NOT EXISTS accounts (
     transaction_count_data INTEGER,
     PRIMARY KEY (e5, account_id)
 );
+
+CREATE INDEX IF NOT EXISTS idx_accounts_account_id_address ON accounts (e5, account_id, address);

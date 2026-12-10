@@ -1,16 +1,19 @@
 use crate::AppState;
+use crate::E5SyncState;
 
 use alloy::{
     primitives::{U256, address},
     providers::ProviderBuilder,
-    sol,
+    eips::BlockNumberOrTag, 
+    primitives::B256, 
+    providers::Provider
 };
 use std::{ 
     sync::Arc, 
-    collections::HashMap,
-    time::Duration
+    collections::{BTreeMap, HashMap},
+    time::Duration,
+    error::Error,
 };
-use std::error::Error;
 // use sqlx::sqlite::{
 //     SqliteConnectOptions, 
 //     SqliteJournalMode, 
@@ -31,11 +34,17 @@ use base64::{
     engine::general_purpose::STANDARD, 
     Engine as _
 };
+use chrono::{
+    Utc, 
+    Timelike
+};
 
 
 
 
 type Shared = Arc<AppState>;
+const RPC_DELAY: Duration = Duration::from_millis(2000);
+
 pub async fn load_all_e5_events(state: &Shared) -> Result<(), Box<dyn Error>> {
     let available_e5s_sequencing_info = get_all_e5s_sequencing_info(state).await?;
     
@@ -43,7 +52,8 @@ pub async fn load_all_e5_events(state: &Shared) -> Result<(), Box<dyn Error>> {
         let e5_rpcs = get_e5_rpcs(state, &e5_info.e5).await?;
         let e5_addresses = get_e5_addresses(&state, &e5_info.e5).await?;
         let rpc_to_use = E5s::get_working_e5_rpc_to_use(&e5_rpcs, &e5_addresses[0]).await?;
-        sleep(Duration::from_millis(2000)).await;
+        sleep(RPC_DELAY).await;
+        begin_check_for_reorgs(state, &e5_info.e5, rpc_to_use).await?;
         let block_height: u64;
         let mut new_objects: Vec<Vec<U256>>;
         let mut all_new_hashes: Vec<EcidObject> = Vec::new();
@@ -53,29 +63,29 @@ pub async fn load_all_e5_events(state: &Shared) -> Result<(), Box<dyn Error>> {
         }else{
             (block_height, new_objects) = E5s::load_newer_event_data(&state, &e5_info, &rpc_to_use, &e5_addresses[0]).await?;
         }
-        sleep(Duration::from_millis(2000)).await;
+        sleep(RPC_DELAY).await;
         
         let (mut cid_to_target_pointer, mut target_to_internal_id_pointer) = E52s::load_newer_event_data(&state, &e5_info, &rpc_to_use, &e5_addresses[1], &block_height, &mut all_new_hashes).await?;
-        sleep(Duration::from_millis(2000)).await;
+        sleep(RPC_DELAY).await;
         
         F5s::load_newer_event_data(&state, &e5_info, &rpc_to_use, &e5_addresses[2], &block_height, &mut new_objects[2/* new_subscriptions */]).await?;
-        sleep(Duration::from_millis(2000)).await;
+        sleep(RPC_DELAY).await;
         
         G5s::load_newer_event_data(&state, &e5_info, &rpc_to_use, &e5_addresses[3], &block_height, &mut new_objects[2/* new_contracts */]).await?;
-        sleep(Duration::from_millis(2000)).await;
+        sleep(RPC_DELAY).await;
 
         G52s::load_newer_event_data(&state, &e5_info, &rpc_to_use, &e5_addresses[4], &block_height).await?;
-        sleep(Duration::from_millis(2000)).await;
+        sleep(RPC_DELAY).await;
 
         H5s::load_newer_event_data(&state, &e5_info, &rpc_to_use, &e5_addresses[5], &block_height ,&mut new_objects[1/* new_exchanges */], &e5_addresses[6]).await?;
-        sleep(Duration::from_millis(2000)).await;
+        sleep(RPC_DELAY).await;
 
         if e5_info.e5 == "E25" {
             Old_H52s::load_newer_event_data(&state, &e5_info, &rpc_to_use, &e5_addresses[6], &block_height, &mut all_new_hashes).await?;
-            sleep(Duration::from_millis(2000)).await;
+            sleep(RPC_DELAY).await;
         }else{
             H52s::load_newer_event_data(&state, &e5_info, &rpc_to_use, &e5_addresses[6], &block_height, &mut all_new_hashes).await?;
-            sleep(Duration::from_millis(2000)).await;
+            sleep(RPC_DELAY).await;
         }
         
         fetch_and_store_ecid_hash_data(state, &all_new_hashes, &mut cid_to_target_pointer, &mut target_to_internal_id_pointer, &e5_info.e5).await?;
@@ -860,7 +870,9 @@ pub struct Trend {
     pub tag: String,
     pub state: String,
     pub object_id: i64,
-    pub e5: String
+    pub e5: String,
+    pub hits: i64,
+    pub time_height: i64,
 }
 
 async fn record_object_trends(
@@ -871,6 +883,14 @@ async fn record_object_trends(
     target_to_internal_id_pointer: &mut HashMap<i64, String>,
     e5: &str,
 ) -> Result<(), sqlx::Error> {
+    let now = Utc::now();
+    let start_of_hour = now
+        .with_minute(0).unwrap()
+        .with_second(0).unwrap()
+        .with_nanosecond(0).unwrap();
+
+    let timestamp_ms = start_of_hour.timestamp();
+    let mut trends: Vec<Trend> = Vec::new();
 
     for object_id in object_ids {
         let internal_id = match target_to_internal_id_pointer.get(object_id) {
@@ -903,7 +923,7 @@ async fn record_object_trends(
             _ => continue,
         };
 
-        let mut trends: Vec<Trend> = Vec::new();
+        
         for tag in tags {
             let trend = Trend {
                 trend_type: String::from("uploads"),
@@ -913,12 +933,51 @@ async fn record_object_trends(
                 state: String::from(location_state),
                 object_id: *object_id,
                 e5: String::from(e5),
+                hits: 1,
+                time_height: timestamp_ms
             };
             trends.push(trend)
         }
-
-        store_trend_data(state, &trends).await?;
     }
+
+    for object_id in object_ids {
+        let internal_id = match target_to_internal_id_pointer.get(object_id) {
+            Some(internal) => internal,
+            None => continue,
+        };
+
+        let container_data_registry = match run_data.tags.get(internal_id) {
+            Some(entry) => entry,
+            None => continue,
+        };
+
+        let item_type = match container_data_registry {
+            ContainerDataTagEntry::Type(item_type) => item_type,
+            _ => continue,
+        };
+
+        let countries = match container_data_registry {
+            ContainerDataTagEntry::Countries(elements) => elements,
+            _ => continue,
+        };
+
+        for country in countries {
+            let trend = Trend {
+                trend_type: String::from("object_targeted_states"),
+                item_type: String::from(item_type),
+                language: String::from(""),
+                tag: String::from(country),
+                state: String::from(""),
+                object_id: *object_id,
+                e5: String::from(e5),
+                hits: 1,
+                time_height: timestamp_ms
+            };
+            trends.push(trend)
+        }
+    }
+
+    store_trend_data(state, &trends).await?;
 
     Ok(())
 }
@@ -937,7 +996,7 @@ async fn store_trend_data(
     // 4 binds per row, so 5,000 rows = 20,000 binds (limit is 32,766)
     for chunk in trends.chunks(5_000) {
         let mut qb: QueryBuilder<Sqlite> = QueryBuilder::new(
-            "INSERT INTO trend_data (e5, trend_type, item_type, language, tag, state, object_id) ",
+            "INSERT INTO trend_data (e5, trend_type, item_type, language, tag, state, object_id, hits, time_height) ",
         );
 
         qb.push_values(chunk, |mut b, l| {
@@ -947,8 +1006,15 @@ async fn store_trend_data(
             .push_bind(&l.language)
             .push_bind(&l.tag)
             .push_bind(&l.state)
-            .push_bind(&l.object_id);
+            .push_bind(&l.object_id)
+            .push_bind(l.hits)
+            .push_bind(l.time_height);
         });
+
+        qb.push(
+            " ON CONFLICT(e5, trend_type, item_type, language, tag, object_id, time_height)
+              DO UPDATE SET hits = trend_data.hits + excluded.hits",
+        );
 
         changed += qb.build().execute(&mut *tx).await?.rows_affected();
     }
@@ -976,6 +1042,171 @@ pub async fn object_ids_for_tag(
 
 
 
+
+
+pub async fn begin_check_for_reorgs(
+    state: &Shared,
+    e5: &str,
+    rpc: &E5RPC
+) -> Result<(), Box<dyn Error>> {
+    let rpc_url: alloy::transports::http::reqwest::Url = rpc.link.parse()?;
+    let provider = ProviderBuilder::new().connect_http(rpc_url);
+    let mut sync = state.sync.lock().await;
+    check_for_reorgs(state, &provider, e5, &mut sync).await?;
+
+    Ok(())
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct BlockRecord {
+    pub hash: B256,
+    pub timestamp: u64,
+}
+
+async fn fetch_block_record<P: Provider>(
+    provider: &P,
+    number: u64,
+) -> Result<Option<BlockRecord>, Box<dyn Error>> {
+    let block = provider
+        .get_block_by_number(BlockNumberOrTag::Number(number))
+        .await?;
+    sleep(RPC_DELAY).await;
+    Ok(block.map(|b| BlockRecord {
+        hash: b.header.hash,
+        timestamp: b.header.timestamp,
+    }))
+}
+
+pub async fn check_for_reorgs<P: Provider>(
+    state: &Shared,
+    provider: &P,
+    e5: &str,
+    sync: &mut E5SyncState,
+) -> Result<Option<u64>, Box<dyn Error>> {
+    let current_block_number = provider.get_block_number().await?;
+    if current_block_number == 0 {
+        return Ok(None);
+    }
+    sleep(RPC_DELAY).await;
+
+    let Some(current) = fetch_block_record(provider, current_block_number).await? else {
+        return Ok(None); // node doesn't have its own tip yet, try next round
+    };
+
+    // first run: nothing recorded yet
+    let Some((&last_number, &last_recorded)) = sync.block_hashes.last_key_value() else {
+        sync.block_hashes.insert(current_block_number, current);
+        return Ok(None);
+    };
+
+    // compare our last recorded block against the chain
+    let last_on_chain = fetch_block_record(provider, last_number).await?;
+    let reorged = last_on_chain.map_or(true, |b| b.hash != last_recorded.hash);
+
+    if !reorged {
+        // record normally (inserting the same block twice is harmless)
+        sync.block_hashes.insert(current_block_number, current);
+        return Ok(None);
+    }
+
+    // reorg: walk backwards through recorded blocks to find the last one that still matches
+    let candidates: Vec<u64> = sync.block_hashes.keys().rev().skip(1).copied().collect();
+    let mut last_matching: Option<(u64, u64)> = None; // (block number, timestamp)
+
+    for number in candidates {
+        let recorded = sync.block_hashes[&number];
+        if let Some(on_chain) = fetch_block_record(provider, number).await? {
+            if on_chain.hash == recorded.hash {
+                last_matching = Some((number, on_chain.timestamp));
+                break;
+            }
+        }
+    }
+
+    let (last_matching_block, last_matching_time) = match last_matching {
+        Some(m) => m,
+        None => {
+            // nothing matched: fall back to the first block
+            let first = fetch_block_record(provider, sync.first_block)
+                .await?
+                .ok_or("first block not found on node")?;
+            (sync.first_block, first.timestamp)
+        }
+    };
+
+    // 1. delete from the DB first, so a failure here leaves our in-memory state untouched
+    //    and the next call detects the reorg again
+    let deleted = delete_all_events_after_specific_block(state, e5, last_matching_block, last_matching_time).await?;
+    let affected_blocks = current_block_number - last_matching_block;
+    record_reorg(state, e5, last_matching_block, affected_blocks, last_matching_time).await?;
+    println!("reorg on {e5}: rolled back to block {last_matching_block}, deleted {deleted} events");
+
+    // 2. then roll back in-memory state
+    if last_matching.is_none() {
+        sync.block_hashes.clear();
+    } else {
+        // split_off returns everything >= the key, so this drops all blocks after the match
+        let _ = sync.block_hashes.split_off(&(last_matching_block + 1));
+    }
+    for cursor in sync.current_block.values_mut() {
+        *cursor = last_matching_block;
+    }
+
+    Ok(Some(last_matching_block))
+}
+
+
+async fn delete_all_events_after_specific_block(
+    state: &Shared,
+    e5: &str,
+    block: u64,
+    time: u64,
+) -> Result<u64, sqlx::Error> {
+    let mut tx = state.db.begin().await?;
+
+    let res = sqlx::query("DELETE FROM event_logs WHERE e5 = ? AND block_number > ?")
+        .bind(e5)
+        .bind(block as i64)
+        .execute(&mut *tx)
+        .await?;
+
+    sqlx::query("DELETE FROM trend_data WHERE e5 = ? AND trend_type IN ('uploads', 'object_targeted_states') AND timestamp > ?")
+        .bind(e5)
+        .bind(time as i64)
+        .execute(&mut *tx)
+        .await?;
+
+    tx.commit().await?;
+    Ok(res.rows_affected())
+}
+
+pub struct Reorg {
+    last_valid_block: i64,
+    affected_blocks: i64,
+    last_valid_block_timestamp: i64,
+    e5: String,
+}
+
+async fn record_reorg(
+    state: &Shared,
+    e5: &str,
+    last_valid_block: u64,
+    affected_blocks: u64,
+    last_valid_block_timestamp: u64,
+)  -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "INSERT INTO reorg_data (last_valid_block, affected_blocks, last_valid_block_timestamp, e5) VALUES (?, ?, ?, ?)
+         ON CONFLICT(cid) DO NOTHING",
+    )
+    .bind(last_valid_block as i64)
+    .bind(affected_blocks as i64)
+    .bind(last_valid_block_timestamp as i64)
+    .bind(e5)
+    .execute(&state.db)
+    .await?;
+
+    Ok(())
+}
 
 
 

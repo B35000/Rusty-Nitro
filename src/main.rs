@@ -5,7 +5,7 @@ pub mod blockchain_work;
 
 /* imports and required external crates */
 use std::{
-    collections::HashMap, 
+    collections::{HashMap, BTreeMap}, 
     env, 
     sync::Arc, 
     time::Duration,
@@ -80,7 +80,15 @@ pub struct AppState {
     peers: Arc<Mutex<RwLock<HashMap<String, Client>>>>,
     db: SqlitePool,
     beacon_indexer: String,
-    http: reqwest::Client
+    http: reqwest::Client,
+    sync: Arc<Mutex<E5SyncState>>
+}
+
+#[derive(Debug, Default)]
+pub struct E5SyncState {
+    pub first_block: u64,
+    pub block_hashes: BTreeMap<u64, blockchain_work::BlockRecord>,
+    pub current_block: HashMap<String, u64>,
 }
 
 type Shared = Arc<AppState>;
@@ -191,7 +199,6 @@ async fn schedule_background_jobs(
 
 async fn save_backup(state: &AppState) -> Result<(), Box<dyn std::error::Error>> {
 
-
     Ok(())
 }
 
@@ -202,6 +209,12 @@ async fn load_backup() -> Result<AppState, Box<dyn std::error::Error>> {
             .build();
     let db = init_db().await?;
 
+    let new_sync = E5SyncState {
+        first_block: 0,
+        block_hashes: BTreeMap::new(),
+        current_block: HashMap::new(),
+    };
+
     let state = AppState {
         node_id: Arc::new(Mutex::new(env::var("NODE_ID").unwrap_or_else(|_| "node-a".into()))),
         seen: Arc::new(Mutex::new(seen)),
@@ -209,6 +222,7 @@ async fn load_backup() -> Result<AppState, Box<dyn std::error::Error>> {
         db,
         beacon_indexer: String::from("https://server.twentythreeinreverse.com"),
         http: reqwest::Client::new(),
+        sync: Arc::new(Mutex::new(new_sync)),
     };
     
     Ok(state)

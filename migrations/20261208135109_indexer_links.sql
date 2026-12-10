@@ -5,3 +5,5 @@ CREATE TABLE IF NOT EXISTS indexer_links (
     indexer_link  TEXT NOT NULL,
     PRIMARY KEY (e5, indexer_id)
 );
+
+CREATE INDEX IF NOT EXISTS idx_indexer_links_indexer_id_link ON indexer_links (e5, indexer_id, indexer_link);

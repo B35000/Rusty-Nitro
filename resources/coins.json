@@ -1,0 +1,359 @@
+{
+    "data": [
+        {
+            "id": "acala",
+            "symbol": "aca",
+            "name": "Acala"
+        },
+        {
+            "id": "algorand",
+            "symbol": "algo",
+            "name": "Algorand"
+        },
+        {
+            "id": "apecoin",
+            "symbol": "ape",
+            "name": "ApeCoin"
+        },
+        {
+            "id": "polkadot",
+            "symbol": "dot",
+            "name": "Polkadot"
+        },
+        {
+            "id": "kusama",
+            "symbol": "ksm",
+            "name": "Kusama"
+        },
+        {
+            "id": "aptos",
+            "symbol": "apt",
+            "name": "Aptos"
+        },
+        {
+            "id": "arweave",
+            "symbol": "ar",
+            "name": "Arweave"
+        },
+        {
+            "id": "astar",
+            "symbol": "astr",
+            "name": "Astar"
+        },
+        {
+            "id": "avalanche-2",
+            "symbol": "avax",
+            "name": "Avalanche"
+        },
+        {
+            "id": "berachain-bera",
+            "symbol": "bera",
+            "name": "Berachain"
+        },
+        {
+            "id": "binancecoin",
+            "symbol": "bnb",
+            "name": "BNB"
+        },
+        {
+            "id": "bitcoin",
+            "symbol": "btc",
+            "name": "Bitcoin"
+        },
+        {
+            "id": "bitcoin-cash",
+            "symbol": "bch",
+            "name": "Bitcoin Cash"
+        },
+        {
+            "id": "canto",
+            "symbol": "canto",
+            "name": "CANTO"
+        },
+        {
+            "id": "cardano",
+            "symbol": "ada",
+            "name": "Cardano"
+        },
+        {
+            "id": "celestia",
+            "symbol": "tia",
+            "name": "Celestia"
+        },
+        {
+            "id": "celo",
+            "symbol": "celo",
+            "name": "Celo"
+        },
+        {
+            "id": "coinex-token",
+            "symbol": "cet",
+            "name": "CoinEx"
+        },
+        {
+            "id": "conflux-token",
+            "symbol": "cfx",
+            "name": "Conflux"
+        },
+        {
+            "id": "coredaoorg",
+            "symbol": "core",
+            "name": "Core"
+        },
+        {
+            "id": "cosmos",
+            "symbol": "atom",
+            "name": "Cosmos Hub"
+        },
+        {
+            "id": "crypto-com-chain",
+            "symbol": "cro",
+            "name": "Cronos"
+        },
+        {
+            "id": "dash",
+            "symbol": "dash",
+            "name": "DASH"
+        },
+        {
+            "id": "dogecoin",
+            "symbol": "doge",
+            "name": "Dogecoin"
+        },
+        {
+            "id": "ethereum",
+            "symbol": "eth",
+            "name": "Ethereum"
+        },
+        {
+            "id": "ethereum-classic",
+            "symbol": "etc",
+            "name": "Ethereum Classic"
+        },
+        {
+            "id": "filecoin",
+            "symbol": "fil",
+            "name": "Filecoin"
+        },
+        {
+            "id": "flare-networks",
+            "symbol": "flr",
+            "name": "Flare"
+        },
+        {
+            "id": "frax-share",
+            "symbol": "frax",
+            "name": "Fraxtal"
+        },
+        {
+            "id": "fuse-network-token",
+            "symbol": "fuse",
+            "name": "Fuse"
+        },
+        {
+            "id": "gas",
+            "symbol": "gas",
+            "name": "Gas"
+        },
+        {
+            "id": "hedera-hashgraph",
+            "symbol": "hbar",
+            "name": "Hedera"
+        },
+        {
+            "id": "hyperliquid",
+            "symbol": "hype",
+            "name": "Hyperliquid"
+        },
+        {
+            "id": "internet-computer",
+            "symbol": "icp",
+            "name": "Internet Computer"
+        },
+        {
+            "id": "injective-protocol",
+            "symbol": "inj",
+            "name": "Injective"
+        },
+        {
+            "id": "iota",
+            "symbol": "iota",
+            "name": "IOTA"
+        },
+        {
+            "id": "iotex",
+            "symbol": "iotx",
+            "name": "IoTeX"
+        },
+        {
+            "id": "kaia",
+            "symbol": "kaia",
+            "name": "Kaia"
+        },
+        {
+            "id": "kava",
+            "symbol": "kava",
+            "name": "Kava"
+        },
+        {
+            "id": "litecoin",
+            "symbol": "ltc",
+            "name": "Litecoin"
+        },
+        {
+            "id": "mantle",
+            "symbol": "mnt",
+            "name": "Mantle"
+        },
+        {
+            "id": "metis-token",
+            "symbol": "metis",
+            "name": "Metis"
+        },
+        {
+            "id": "monero",
+            "symbol": "???",
+            "name": "??????"
+        },
+        {
+            "id": "near",
+            "symbol": "near",
+            "name": "Near"
+        },
+        {
+            "id": "okb",
+            "symbol": "okb",
+            "name": "OKB"
+        },
+        {
+            "id": "plasma",
+            "symbol": "xpl",
+            "name": "Plasma"
+        },
+        {
+            "id": "plume",
+            "symbol": "plume",
+            "name": "Plume"
+        },
+        {
+            "id": "polygon-ecosystem-token",
+            "symbol": "pol",
+            "name": "POL (ex-MATIC)"
+        },
+        {
+            "id": "rei-network",
+            "symbol": "rei",
+            "name": "REI Network"
+        },
+        {
+            "id": "ripple",
+            "symbol": "xrp",
+            "name": "XRP"
+        },
+        {
+            "id": "ronin",
+            "symbol": "ron",
+            "name": "Ronin"
+        },
+        {
+            "id": "sei-network",
+            "symbol": "sei",
+            "name": "Sei"
+        },
+        {
+            "id": "solana",
+            "symbol": "sol",
+            "name": "Solana"
+        },
+        {
+            "id": "sonic-3",
+            "symbol": "s",
+            "name": "Sonic"
+        },
+        {
+            "id": "stellar",
+            "symbol": "xlm",
+            "name": "Stellar"
+        },
+        {
+            "id": "blockstack",
+            "symbol": "stx",
+            "name": "Stacks"
+        },
+        {
+            "id": "sui",
+            "symbol": "sui",
+            "name": "Sui"
+        },
+        {
+            "id": "telos",
+            "symbol": "tlos",
+            "name": "Telos"
+        },
+        {
+            "id": "tezos",
+            "symbol": "xtz",
+            "name": "Tezos"
+        },
+        {
+            "id": "tomochain",
+            "symbol": "vic",
+            "name": "Viction"
+        },
+        {
+            "id": "the-open-network",
+            "symbol": "gram",
+            "name": "Gram"
+        },
+        {
+            "id": "tron",
+            "symbol": "trx",
+            "name": "TRON"
+        },
+        {
+            "id": "xdai",
+            "symbol": "xdai",
+            "name": "XDAI"
+        },
+        {
+            "id": "xdce-crowd-sale",
+            "symbol": "xdc",
+            "name": "Xinfin Network"
+        },
+        {
+            "id": "zcash",
+            "symbol": "zec",
+            "name": "Zcash"
+        },
+        {
+            "id": "zksync-staked-eth",
+            "symbol": "zketh",
+            "name": "ZKsync Staked ETH"
+        },
+        {
+            "id": "elrond-erd-2",
+            "symbol": "egld",
+            "name": "multiversx"
+        },
+        {
+            "id": "somnia",
+            "symbol": "somi",
+            "name": "Somnia"
+        },
+        {
+            "id": "monad",
+            "symbol": "mon",
+            "name": "Monad"
+        },
+        {
+            "id": "immutable-x",
+            "symbol": "imx",
+            "name": "Immutable"
+        },
+        {
+            "id": "sophon",
+            "symbol": "soph",
+            "name": "Sophon"
+        }
+    ]
+}

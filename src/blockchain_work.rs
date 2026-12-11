@@ -38,6 +38,7 @@ use chrono::{
     Utc, 
     Timelike
 };
+use futures::future::join_all;
 
 
 
@@ -47,49 +48,57 @@ const RPC_DELAY: Duration = Duration::from_millis(2000);
 
 pub async fn load_all_e5_events(state: &Shared) -> Result<(), Box<dyn Error>> {
     let available_e5s_sequencing_info = get_all_e5s_sequencing_info(state).await?;
-    
-    for e5_info in available_e5s_sequencing_info {
-        let e5_rpcs = get_e5_rpcs(state, &e5_info.e5).await?;
-        let e5_addresses = get_e5_addresses(&state, &e5_info.e5).await?;
-        let rpc_to_use = E5s::get_working_e5_rpc_to_use(&e5_rpcs, &e5_addresses[0]).await?;
-        sleep(RPC_DELAY).await;
-        begin_check_for_reorgs(state, &e5_info.e5, rpc_to_use).await?;
-        let block_height: u64;
-        let mut new_objects: Vec<Vec<U256>>;
-        let mut all_new_hashes: Vec<EcidObject> = Vec::new();
-
-        if e5_info.e5 == "E25" {
-            (block_height, new_objects) = Old_E5s::load_newer_event_data(&state, &e5_info, &rpc_to_use, &e5_addresses[0]).await?;
-        }else{
-            (block_height, new_objects) = E5s::load_newer_event_data(&state, &e5_info, &rpc_to_use, &e5_addresses[0]).await?;
+    let tasks = available_e5s_sequencing_info.iter().map(|e5_info| async move {
+        if let Err(e) = load_e5_events(state, &e5_info).await {
+            let e5 = &e5_info.e5;
+            eprintln!("{e5}: event loading update failed: {e}");
         }
-        sleep(RPC_DELAY).await;
-        
-        let (mut cid_to_target_pointer, mut target_to_internal_id_pointer) = E52s::load_newer_event_data(&state, &e5_info, &rpc_to_use, &e5_addresses[1], &block_height, &mut all_new_hashes).await?;
-        sleep(RPC_DELAY).await;
-        
-        F5s::load_newer_event_data(&state, &e5_info, &rpc_to_use, &e5_addresses[2], &block_height, &mut new_objects[2/* new_subscriptions */]).await?;
-        sleep(RPC_DELAY).await;
-        
-        G5s::load_newer_event_data(&state, &e5_info, &rpc_to_use, &e5_addresses[3], &block_height, &mut new_objects[2/* new_contracts */]).await?;
-        sleep(RPC_DELAY).await;
+    });
+    join_all(tasks).await;
+    Ok(())
+}
 
-        G52s::load_newer_event_data(&state, &e5_info, &rpc_to_use, &e5_addresses[4], &block_height).await?;
-        sleep(RPC_DELAY).await;
+pub async fn load_e5_events(state: &Shared, e5_info: &E5SequencingInfo) -> Result<(), Box<dyn Error>> {    
+    let e5_rpcs = get_e5_rpcs(state, &e5_info.e5).await?;
+    let e5_addresses = get_e5_addresses(&state, &e5_info.e5).await?;
+    let rpc_to_use = E5s::get_working_e5_rpc_to_use(&e5_rpcs, &e5_addresses[0]).await?;
+    sleep(RPC_DELAY).await;
+    begin_check_for_reorgs(state, &e5_info.e5, rpc_to_use).await?;
+    let block_height: u64;
+    let mut new_objects: Vec<Vec<U256>>;
+    let mut all_new_hashes: Vec<EcidObject> = Vec::new();
 
-        H5s::load_newer_event_data(&state, &e5_info, &rpc_to_use, &e5_addresses[5], &block_height ,&mut new_objects[1/* new_exchanges */], &e5_addresses[6]).await?;
-        sleep(RPC_DELAY).await;
-
-        if e5_info.e5 == "E25" {
-            Old_H52s::load_newer_event_data(&state, &e5_info, &rpc_to_use, &e5_addresses[6], &block_height, &mut all_new_hashes).await?;
-            sleep(RPC_DELAY).await;
-        }else{
-            H52s::load_newer_event_data(&state, &e5_info, &rpc_to_use, &e5_addresses[6], &block_height, &mut all_new_hashes).await?;
-            sleep(RPC_DELAY).await;
-        }
-        
-        fetch_and_store_ecid_hash_data(state, &all_new_hashes, &mut cid_to_target_pointer, &mut target_to_internal_id_pointer, &e5_info.e5).await?;
+    if e5_info.e5 == "E25" {
+        (block_height, new_objects) = Old_E5s::load_newer_event_data(&state, &e5_info, &rpc_to_use, &e5_addresses[0]).await?;
+    }else{
+        (block_height, new_objects) = E5s::load_newer_event_data(&state, &e5_info, &rpc_to_use, &e5_addresses[0]).await?;
     }
+    sleep(RPC_DELAY).await;
+    
+    let (mut cid_to_target_pointer, mut target_to_internal_id_pointer) = E52s::load_newer_event_data(&state, &e5_info, &rpc_to_use, &e5_addresses[1], &block_height, &mut all_new_hashes).await?;
+    sleep(RPC_DELAY).await;
+    
+    F5s::load_newer_event_data(&state, &e5_info, &rpc_to_use, &e5_addresses[2], &block_height, &mut new_objects[2/* new_subscriptions */]).await?;
+    sleep(RPC_DELAY).await;
+    
+    G5s::load_newer_event_data(&state, &e5_info, &rpc_to_use, &e5_addresses[3], &block_height, &mut new_objects[2/* new_contracts */]).await?;
+    sleep(RPC_DELAY).await;
+
+    G52s::load_newer_event_data(&state, &e5_info, &rpc_to_use, &e5_addresses[4], &block_height).await?;
+    sleep(RPC_DELAY).await;
+
+    H5s::load_newer_event_data(&state, &e5_info, &rpc_to_use, &e5_addresses[5], &block_height ,&mut new_objects[1/* new_exchanges */], &e5_addresses[6]).await?;
+    sleep(RPC_DELAY).await;
+
+    if e5_info.e5 == "E25" {
+        Old_H52s::load_newer_event_data(&state, &e5_info, &rpc_to_use, &e5_addresses[6], &block_height, &mut all_new_hashes).await?;
+        sleep(RPC_DELAY).await;
+    }else{
+        H52s::load_newer_event_data(&state, &e5_info, &rpc_to_use, &e5_addresses[6], &block_height, &mut all_new_hashes).await?;
+        sleep(RPC_DELAY).await;
+    }
+    
+    fetch_and_store_ecid_hash_data(state, &all_new_hashes, &mut cid_to_target_pointer, &mut target_to_internal_id_pointer, &e5_info.e5).await?;
 
     Ok(())
 }
@@ -1051,7 +1060,8 @@ pub async fn begin_check_for_reorgs(
 ) -> Result<(), Box<dyn Error>> {
     let rpc_url: alloy::transports::http::reqwest::Url = rpc.link.parse()?;
     let provider = ProviderBuilder::new().connect_http(rpc_url);
-    let mut sync = state.sync.lock().await;
+    let mut all = state.sync.write().await;
+    let mut sync = all.entry(e5.to_string()).or_default();
     check_for_reorgs(state, &provider, e5, &mut sync).await?;
 
     Ok(())

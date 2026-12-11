@@ -42,7 +42,6 @@ impl AppState {
         // Clone clients out so we don't hold the lock across awaits
         let clients: Vec<(String, Client)> = self
             .peers
-            .lock().await
             .read()
             .await
             .iter()
@@ -147,7 +146,7 @@ async fn maintain_peer(url: String, state: Arc<AppState>,) {
         match result {
             Ok(client) => {
                 println!("connected to peer {url}");
-                state.peers.lock().await.write().await.insert(url.clone(), client);
+                state.peers.write().await.insert(url.clone(), client);
                 return; // the library handles reconnects from here
             }
             Err(e) => {

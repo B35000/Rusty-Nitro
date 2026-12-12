@@ -58,7 +58,10 @@ pub async fn load_all_e5_events(state: &Shared) -> Result<(), Box<dyn Error>> {
     Ok(())
 }
 
-pub async fn load_e5_events(state: &Shared, e5_info: &E5SequencingInfo) -> Result<(), Box<dyn Error>> {    
+pub async fn load_e5_events(
+    state: &Shared, 
+    e5_info: &E5SequencingInfo
+) -> Result<(), Box<dyn Error>> {
     let e5_rpcs = get_e5_rpcs(state, &e5_info.e5).await?;
     let e5_addresses = get_e5_addresses(&state, &e5_info.e5).await?;
     let rpc_to_use = E5s::get_working_e5_rpc_to_use(&e5_rpcs, &e5_addresses[0]).await?;
@@ -213,6 +216,8 @@ async fn get_all_e5s_sequencing_info(
 
 
 
+
+
 #[derive(Debug, Clone, sqlx::FromRow)]
 pub struct EventLog {
     pub p1: String,
@@ -226,13 +231,43 @@ pub struct EventLog {
     pub p9: String,
     pub p10: String,
     pub p11: String,
-    pub block_number: u64,
-    pub block_timestamp: u64,
+    pub block_number: i64,
+    pub block_timestamp: i64,
     pub event_name: String,
     pub contract_name: String,
+    #[sqlx(json)]
     pub addresses: Vec<String>,
     pub e5: String,
     pub tx_hash: String,
+    pub log_index: i64
+}
+
+impl EventLog {
+    /// Equivalent of eventt['returnValues'][key]
+    pub fn param(&self, key: &str) -> Option<&str> {
+        let v = match key {
+            "p1" => &self.p1,
+            "p2" => &self.p2,
+            "p3" => &self.p3,
+            "p4" => &self.p4,
+            "p5" => &self.p5,
+            "p6" => &self.p6,
+            "p7" => &self.p7,
+            "p8" => &self.p8,
+            "p9" => &self.p9,
+            "p10" => &self.p10,
+            "p11" => &self.p11,
+            _ => return None,
+        };
+        Some(v.as_str())
+    }
+}
+
+enum Condition<'a> {
+    /// plain value: exact match
+    Equals(&'a str),
+    /// "$$:a|b|c": the value equals, or starts with, any item
+    OneOf(Vec<&'a str>),
 }
 
 pub async fn insert_logs_into_db(
@@ -249,8 +284,8 @@ pub async fn insert_logs_into_db(
         let mut qb: QueryBuilder<Sqlite> = QueryBuilder::new(
             "INSERT INTO event_logs (
                 p1, p2, p3, p4, p5, p6, p7, p8, p9, p10, p11,
-                block_number, block_timestamp, event_name, contract_name
-                addresses, e5, tx_hash
+                block_number, block_timestamp, event_name, contract_name,
+                addresses, e5, tx_hash, log_index
             ) ",
         );
 
@@ -266,13 +301,14 @@ pub async fn insert_logs_into_db(
                 .push_bind(&r.p9)
                 .push_bind(&r.p10)
                 .push_bind(&r.p11)
-                .push_bind(r.block_number as i64)
-                .push_bind(r.block_timestamp as i64)
+                .push_bind(r.block_number)
+                .push_bind(r.block_timestamp)
                 .push_bind(&r.event_name)
                 .push_bind(&r.contract_name)
                 .push_bind(Json(&r.addresses))
                 .push_bind(&r.e5)
-                .push_bind(&r.tx_hash);
+                .push_bind(&r.tx_hash)
+                .push_bind(&r.log_index);
         });
 
         qb.push(" ON CONFLICT (tx_hash) DO NOTHING");
@@ -282,6 +318,91 @@ pub async fn insert_logs_into_db(
     tx.commit().await?;
     Ok(inserted)
 }
+
+pub async fn fetch_event_data_for_specific_e5(
+    state: &Shared, 
+    requested_e5: &str,
+    requested_contract: &str,
+    requested_event_id: &str,
+) -> Result<Vec<EventLog>, sqlx::Error> {
+    sqlx::query_as(
+        "SELECT * FROM event_logs
+         WHERE e5 = ? AND contract_name = ? AND event_name = ?
+         ORDER BY block_number, rowid",
+    )
+    .bind(requested_e5)
+    .bind(requested_contract)
+    .bind(requested_event_id)
+    .fetch_all(&state.db)
+    .await
+}
+
+pub async fn filter_events(
+    state: &Shared,
+    requested_e5: &str,
+    requested_contract: &str,
+    requested_event_id: &str,
+    filter: &HashMap<String, String>,
+    from_filter: &HashMap<String, String>
+) -> Result<Vec<EventLog>, Box<dyn Error>> {
+    let mut events = fetch_event_data_for_specific_e5(
+        state,
+        requested_e5,
+        requested_contract,
+        requested_event_id,
+    )
+    .await?;
+
+    // parse the filter once, not once per event
+    let conditions: Vec<(&str, Condition)> = filter
+        .iter()
+        .map(|(key, value)| {
+            let cond = match value.strip_prefix("$$:") {
+                Some(list) => Condition::OneOf(list.split('|').collect()),
+                None => Condition::Equals(value.as_str()),
+            };
+            (key.as_str(), cond)
+        })
+        .collect();
+
+    // parseInt(x) < NaN is always false in JS, so an unparseable threshold
+    // means "don't filter", which is what None does here
+    let from: Option<(&str, U256)> = match (from_filter.get("p"), from_filter.get("value")) {
+        (Some(p), Some(v)) => v.parse::<U256>().ok().map(|min| (p.as_str(), min)),
+        _ => None,
+    };
+
+    events.retain(|ev| {
+        for (key, cond) in &conditions {
+            let Some(actual) = ev.param(key) else {
+                return false; // unknown param name: can't match
+            };
+            let ok = match cond {
+                Condition::Equals(expected) => actual == *expected,
+                // starts_with also covers the exact match, which JS checked separately
+                Condition::OneOf(items) => items.iter().any(|item| actual.starts_with(*item)),
+            };
+            if !ok {
+                return false;
+            }
+        }
+
+        if let Some((p, min)) = &from {
+            // unparseable event value -> NaN in JS -> not rejected
+            if let Some(Ok(value)) = ev.param(p).map(|s| s.parse::<U256>()) {
+                if value < *min {
+                    return false;
+                }
+            }
+        }
+        true
+    });
+
+    Ok(events)
+}
+
+
+
 
 
 
@@ -491,6 +612,9 @@ pub async fn get_nitro_link_from_e5_id(
 
     Ok(rows)
 }
+
+
+
 
 
 #[derive(Debug, Clone, sqlx::FromRow)]
@@ -1350,8 +1474,9 @@ pub mod E5s {
 
             for (ev, log) in &events {
                 // let event_name_id = event_name(ev);
-                let block_number = log.block_number.unwrap_or_else(|| { 0 });
-                let block_timestamp = log.block_timestamp.unwrap_or_else(||{ 0 });
+                let block_number = log.block_number.unwrap_or_else(|| { 0 }) as i64;
+                let block_timestamp = log.block_timestamp.unwrap_or_else(||{ 0 }) as i64;
+                let log_index = log.log_index.unwrap_or_default() as i64;
                 let tx_hash = log.transaction_hash.map(|h| h.to_string()).unwrap_or_else(||{ String::from("e") });
                 match ev {
                     E5::E5Events::e1(e) => {
@@ -1375,6 +1500,7 @@ pub mod E5s {
                             addresses: vec![String::new()],
                             e5: String::from(&e5_info.e5),
                             tx_hash,
+                            log_index,
                         });
                         if e.p1 == U256::from(30/* 30(contract_obj_id) */) {
                             new_objects[0/* new_contracts */].push(e.p1)
@@ -1407,6 +1533,7 @@ pub mod E5s {
                             addresses: vec![String::new()],
                             e5: String::from(&e5_info.e5),
                             tx_hash,
+                            log_index,
                         });
                     },
                     E5::E5Events::e3(e) => {
@@ -1430,6 +1557,7 @@ pub mod E5s {
                             addresses: vec![String::new()],
                             e5: String::from(&e5_info.e5),
                             tx_hash,
+                            log_index,
                         });
                     },
                     E5::E5Events::e4(e) => {
@@ -1453,6 +1581,7 @@ pub mod E5s {
                             addresses: vec![String::new()],
                             e5: String::from(&e5_info.e5),
                             tx_hash,
+                            log_index,
                         });
                         accounts.push(e.p1);
                         addresses.push(e.p2.to_string());
@@ -1478,6 +1607,7 @@ pub mod E5s {
                             addresses: vec![String::new()],
                             e5: String::from(&e5_info.e5),
                             tx_hash,
+                            log_index,
                         });
                     },
                     E5::E5Events::e6(e) => {
@@ -1501,6 +1631,7 @@ pub mod E5s {
                             addresses: vec![String::new()],
                             e5: String::from(&e5_info.e5),
                             tx_hash,
+                            log_index,
                         });
                     },
                     E5::E5Events::e7(e) => {
@@ -1532,6 +1663,7 @@ pub mod E5s {
                             ],
                             e5: String::from(&e5_info.e5),
                             tx_hash,
+                            log_index,
                         });
                     },
                 }
@@ -1700,8 +1832,9 @@ pub mod Old_E5s {
 
             for (ev, log) in &events {
                 // let event_name_id = event_name(ev);
-                let block_number = log.block_number.unwrap_or_else(|| { 0 });
-                let block_timestamp = log.block_timestamp.unwrap_or_else(||{ 0 });
+                let block_number = log.block_number.unwrap_or_else(|| { 0 }) as i64;
+                let log_index = log.log_index.unwrap_or_default() as i64;
+                let block_timestamp = log.block_timestamp.unwrap_or_else(||{ 0 }) as i64;
                 let tx_hash = log.transaction_hash.map(|h| h.to_string()).unwrap_or_else(||{ String::from("e") });
                 match ev {
                     E5_OLD::E5_OLDEvents::e1(e) => {
@@ -1725,6 +1858,7 @@ pub mod Old_E5s {
                             addresses: vec![String::new()],
                             e5: String::from(&e5_info.e5),
                             tx_hash,
+                            log_index,
                         });
                         if e.p1 == U256::from(30/* 30(contract_obj_id) */) {
                             new_objects[0/* new_contracts */].push(e.p1)
@@ -1757,6 +1891,7 @@ pub mod Old_E5s {
                             addresses: vec![String::new()],
                             e5: String::from(&e5_info.e5),
                             tx_hash,
+                            log_index,
                         });
                     },
                     E5_OLD::E5_OLDEvents::e3(e) => {
@@ -1780,6 +1915,7 @@ pub mod Old_E5s {
                             addresses: vec![String::new()],
                             e5: String::from(&e5_info.e5),
                             tx_hash,
+                            log_index,
                         });
                     },
                     E5_OLD::E5_OLDEvents::e4(e) => {
@@ -1803,6 +1939,7 @@ pub mod Old_E5s {
                             addresses: vec![String::new()],
                             e5: String::from(&e5_info.e5),
                             tx_hash,
+                            log_index,
                         });
                         accounts.push(e.p1);
                         addresses.push(e.p2.to_string());
@@ -1828,6 +1965,7 @@ pub mod Old_E5s {
                             addresses: vec![String::new()],
                             e5: String::from(&e5_info.e5),
                             tx_hash,
+                            log_index,
                         });
                     },
                     E5_OLD::E5_OLDEvents::e6(e) => {
@@ -1851,6 +1989,7 @@ pub mod Old_E5s {
                             addresses: vec![String::new()],
                             e5: String::from(&e5_info.e5),
                             tx_hash,
+                            log_index,
                         });
                     },
                     E5_OLD::E5_OLDEvents::e7(e) => {
@@ -1882,6 +2021,7 @@ pub mod Old_E5s {
                             ],
                             e5: String::from(&e5_info.e5),
                             tx_hash,
+                            log_index,
                         });
                     },
                 }
@@ -2028,8 +2168,9 @@ pub mod E52s {
             let mut all_events: Vec<EventLog> = Vec::new();
             for (ev, log) in &events {
                 // let event_name_id = event_name(ev);
-                let block_number = log.block_number.unwrap_or_else(|| { 0 });
-                let block_timestamp = log.block_timestamp.unwrap_or_else(||{ 0 });
+                let block_number = log.block_number.unwrap_or_else(|| { 0 }) as i64;
+                let log_index = log.log_index.unwrap_or_default() as i64;
+                let block_timestamp = log.block_timestamp.unwrap_or_else(||{ 0 }) as i64;
                 let tx_hash = log.transaction_hash.map(|h| h.to_string()).unwrap_or_else(||{ String::from("e") });
                 match ev {
                     E52::E52Events::e1(e) => {
@@ -2053,6 +2194,7 @@ pub mod E52s {
                             addresses: vec![String::new()],
                             e5: String::from(&e5_info.e5),
                             tx_hash,
+                            log_index,
                         });
                     },
                     E52::E52Events::e2(e) => {
@@ -2076,6 +2218,7 @@ pub mod E52s {
                             addresses: vec![String::new()],
                             e5: String::from(&e5_info.e5),
                             tx_hash,
+                            log_index,
                         });
                     },
                     E52::E52Events::e3(e) => {
@@ -2099,6 +2242,7 @@ pub mod E52s {
                             addresses: vec![String::new()],
                             e5: String::from(&e5_info.e5),
                             tx_hash,
+                            log_index,
                         });
                     },
                     E52::E52Events::e4(e) => {
@@ -2122,6 +2266,7 @@ pub mod E52s {
                             addresses: vec![String::new()],
                             e5: String::from(&e5_info.e5),
                             tx_hash,
+                            log_index,
                         });
                         if e.p3 == U256::from(400) {
                             let mut id = e.p1.to_string();
@@ -2168,6 +2313,7 @@ pub mod E52s {
                             addresses: vec![String::new()],
                             e5: String::from(&e5_info.e5),
                             tx_hash,
+                            log_index,
                         });
                         match get_ecid_obj(&e.p4) {
                             Ok(obj) => {
@@ -2309,8 +2455,9 @@ pub mod F5s {
 
             for (ev, log) in &events {
                 // let event_name_id = event_name(ev);
-                let block_number = log.block_number.unwrap_or_else(|| { 0 });
-                let block_timestamp = log.block_timestamp.unwrap_or_else(||{ 0 });
+                let block_number = log.block_number.unwrap_or_else(|| { 0 }) as i64;
+                let log_index = log.log_index.unwrap_or_default() as i64;
+                let block_timestamp = log.block_timestamp.unwrap_or_else(||{ 0 }) as i64;
                 let tx_hash = log.transaction_hash.map(|h| h.to_string()).unwrap_or_else(||{ String::from("e") });
                 match ev {
                     F5::F5Events::e1(e) => {
@@ -2334,6 +2481,7 @@ pub mod F5s {
                             addresses: vec![String::new()],
                             e5: String::from(&e5_info.e5),
                             tx_hash,
+                            log_index,
                         });
                     },
                     F5::F5Events::e2(e) => {
@@ -2357,6 +2505,7 @@ pub mod F5s {
                             addresses: vec![String::new()],
                             e5: String::from(&e5_info.e5),
                             tx_hash,
+                            log_index,
                         });
                     },
                     F5::F5Events::e5(e) => {
@@ -2380,6 +2529,7 @@ pub mod F5s {
                             addresses: vec![String::new()],
                             e5: String::from(&e5_info.e5),
                             tx_hash,
+                            log_index,
                         });
                         updated_objects.push(e.p1);
                     },
@@ -2404,6 +2554,7 @@ pub mod F5s {
                             addresses: vec![String::new()],
                             e5: String::from(&e5_info.e5),
                             tx_hash,
+                            log_index,
                         });
                     },
                 }
@@ -2551,8 +2702,9 @@ pub mod G5s {
 
             for (ev, log) in &events {
                 // let event_name_id = event_name(ev);
-                let block_number = log.block_number.unwrap_or_else(|| { 0 });
-                let block_timestamp = log.block_timestamp.unwrap_or_else(||{ 0 });
+                let block_number = log.block_number.unwrap_or_else(|| { 0 }) as i64;
+                let log_index = log.log_index.unwrap_or_default() as i64;
+                let block_timestamp = log.block_timestamp.unwrap_or_else(||{ 0 }) as i64;
                 let tx_hash = log.transaction_hash.map(|h| h.to_string()).unwrap_or_else(||{ String::from("e") });
                 match ev {
                     G5::G5Events::e1(e) => {
@@ -2576,6 +2728,7 @@ pub mod G5s {
                             addresses: vec![String::new()],
                             e5: String::from(&e5_info.e5),
                             tx_hash,
+                            log_index,
                         });
                         proposals.insert(e.p2.to_string(), true);
                     },
@@ -2600,6 +2753,7 @@ pub mod G5s {
                             addresses: vec![String::new()],
                             e5: String::from(&e5_info.e5),
                             tx_hash,
+                            log_index,
                         });
                         updated_objects.push(e.p1);
                     },
@@ -2747,8 +2901,9 @@ pub mod G52s {
 
             for (ev, log) in &events {
                 // let event_name_id = event_name(ev);
-                let block_number = log.block_number.unwrap_or_else(|| { 0 });
-                let block_timestamp = log.block_timestamp.unwrap_or_else(||{ 0 });
+                let block_number = log.block_number.unwrap_or_else(|| { 0 }) as i64;
+                let log_index = log.log_index.unwrap_or_default() as i64;
+                let block_timestamp = log.block_timestamp.unwrap_or_else(||{ 0 }) as i64;
                 let tx_hash = log.transaction_hash.map(|h| h.to_string()).unwrap_or_else(||{ String::from("e") });
                 match ev {
                     G52::G52Events::e1(e) => {
@@ -2772,6 +2927,7 @@ pub mod G52s {
                             addresses: vec![String::new()],
                             e5: String::from(&e5_info.e5),
                             tx_hash,
+                            log_index,
                         });
                     },
                     G52::G52Events::e2(e) => {
@@ -2795,6 +2951,7 @@ pub mod G52s {
                             addresses: vec![String::new()],
                             e5: String::from(&e5_info.e5),
                             tx_hash,
+                            log_index,
                         });
                     },
                     G52::G52Events::e3(e) => {
@@ -2818,6 +2975,7 @@ pub mod G52s {
                             addresses: vec![String::new()],
                             e5: String::from(&e5_info.e5),
                             tx_hash,
+                            log_index,
                         });
                     },
                     G52::G52Events::archive(e) => {
@@ -2841,6 +2999,7 @@ pub mod G52s {
                             addresses: vec![String::new()],
                             e5: String::from(&e5_info.e5),
                             tx_hash,
+                            log_index,
                         });
                     },
                 }
@@ -2957,8 +3116,9 @@ pub mod H5s {
 
             for (ev, log) in &events {
                 // let event_name_id = event_name(ev);
-                let block_number = log.block_number.unwrap_or_else(|| { 0 });
-                let block_timestamp = log.block_timestamp.unwrap_or_else(||{ 0 });
+                let block_number = log.block_number.unwrap_or_else(|| { 0 }) as i64;
+                let log_index = log.log_index.unwrap_or_default() as i64;
+                let block_timestamp = log.block_timestamp.unwrap_or_else(||{ 0 }) as i64;
                 let tx_hash = log.transaction_hash.map(|h| h.to_string()).unwrap_or_else(||{ String::from("e") });
                 match ev {
                     H5::H5Events::e1(e) => {
@@ -2982,6 +3142,7 @@ pub mod H5s {
                             addresses: vec![String::new()],
                             e5: String::from(&e5_info.e5),
                             tx_hash,
+                            log_index,
                         });
                     },
                     H5::H5Events::e2(e) => {
@@ -3005,6 +3166,7 @@ pub mod H5s {
                             addresses: vec![String::new()],
                             e5: String::from(&e5_info.e5),
                             tx_hash,
+                            log_index,
                         });
                     },
                     H5::H5Events::e3(e) => {
@@ -3028,6 +3190,7 @@ pub mod H5s {
                             addresses: vec![String::new()],
                             e5: String::from(&e5_info.e5),
                             tx_hash,
+                            log_index,
                         });
                         updated_objects.push(e.p1);
                     },
@@ -3211,8 +3374,9 @@ pub mod H52s {
 
             for (ev, log) in &events {
                 // let event_name_id = event_name(ev);
-                let block_number = log.block_number.unwrap_or_else(|| { 0 });
-                let block_timestamp = log.block_timestamp.unwrap_or_else(||{ 0 });
+                let block_number = log.block_number.unwrap_or_else(|| { 0 }) as i64;
+                let log_index = log.log_index.unwrap_or_default() as i64;
+                let block_timestamp = log.block_timestamp.unwrap_or_else(||{ 0 }) as i64;
                 let tx_hash = log.transaction_hash.map(|h| h.to_string()).unwrap_or_else(||{ String::from("e") });
                 match ev {
                     H52::H52Events::e1(e) => {
@@ -3236,6 +3400,7 @@ pub mod H52s {
                             addresses: vec![String::new()],
                             e5: String::from(&e5_info.e5),
                             tx_hash,
+                            log_index,
                         });
                     },
                     H52::H52Events::e2(e) => {
@@ -3259,6 +3424,7 @@ pub mod H52s {
                             addresses: vec![String::new()],
                             e5: String::from(&e5_info.e5),
                             tx_hash,
+                            log_index,
                         });
                     },
                     H52::H52Events::e3(e) => {
@@ -3282,6 +3448,7 @@ pub mod H52s {
                             addresses: vec![String::new()],
                             e5: String::from(&e5_info.e5),
                             tx_hash,
+                            log_index,
                         });
                     },
                     H52::H52Events::e5(e) => {
@@ -3305,6 +3472,7 @@ pub mod H52s {
                             addresses: vec![String::new()],
                             e5: String::from(&e5_info.e5),
                             tx_hash,
+                            log_index,
                         });
                         match get_ecid_obj(&e.p4) {
                             Ok(obj) => {
@@ -3336,6 +3504,7 @@ pub mod H52s {
                             addresses: vec![String::new()],
                             e5: String::from(&e5_info.e5),
                             tx_hash,
+                            log_index,
                         });
                     },
                 }
@@ -3482,8 +3651,9 @@ pub mod Old_H52s {
 
             for (ev, log) in &events {
                 // let event_name_id = event_name(ev);
-                let block_number = log.block_number.unwrap_or_else(|| { 0 });
-                let block_timestamp = log.block_timestamp.unwrap_or_else(||{ 0 });
+                let block_number = log.block_number.unwrap_or_else(|| { 0 }) as i64;
+                let log_index = log.log_index.unwrap_or_default() as i64;
+                let block_timestamp = log.block_timestamp.unwrap_or_else(||{ 0 }) as i64;
                 let tx_hash = log.transaction_hash.map(|h| h.to_string()).unwrap_or_else(||{ String::from("e") });
                 match ev {
                     H52_OLD::H52_OLDEvents::e1(e) => {
@@ -3507,6 +3677,7 @@ pub mod Old_H52s {
                             addresses: vec![String::new()],
                             e5: String::from(&e5_info.e5),
                             tx_hash,
+                            log_index,
                         });
                     },
                     H52_OLD::H52_OLDEvents::e2(e) => {
@@ -3530,6 +3701,7 @@ pub mod Old_H52s {
                             addresses: vec![String::new()],
                             e5: String::from(&e5_info.e5),
                             tx_hash,
+                            log_index,
                         });
                     },
                     H52_OLD::H52_OLDEvents::e3(e) => {
@@ -3553,6 +3725,7 @@ pub mod Old_H52s {
                             addresses: vec![String::new()],
                             e5: String::from(&e5_info.e5),
                             tx_hash,
+                            log_index,
                         });
                     },
                     H52_OLD::H52_OLDEvents::e5(e) => {
@@ -3576,6 +3749,7 @@ pub mod Old_H52s {
                             addresses: vec![String::new()],
                             e5: String::from(&e5_info.e5),
                             tx_hash,
+                            log_index,
                         });
                         match get_ecid_obj(&e.p4) {
                             Ok(obj) => {
@@ -3607,6 +3781,7 @@ pub mod Old_H52s {
                             addresses: vec![String::new()],
                             e5: String::from(&e5_info.e5),
                             tx_hash,
+                            log_index,
                         });
                     },
                 }

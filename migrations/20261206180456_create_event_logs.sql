@@ -18,7 +18,8 @@ CREATE TABLE event_logs (
     addresses TEXT NOT NULL DEFAULT '[]',
     e5 TEXT NOT NULL,
     tx_hash INTEGER NOT NULL,
-    UNIQUE (tx_hash)
+    log_index INTEGER NOT NULL,
+    UNIQUE (tx_hash, log_index)
 );
 
 CREATE INDEX IF NOT EXISTS idx_event_logs_e5_block ON event_logs (e5, block_number, event_name, contract_name);

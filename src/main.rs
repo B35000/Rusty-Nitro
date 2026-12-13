@@ -2,6 +2,7 @@
 pub mod socket_work;
 pub mod blockchain_work;
 pub mod coin_ether_price_work;
+pub mod telemetry_work;
 
 
 /* imports and required external crates */
@@ -138,7 +139,6 @@ impl AppState {
 }
 
 
-
 #[derive(Serialize)]
 struct User {
     id: u64,
@@ -220,7 +220,7 @@ async fn schedule_background_jobs(
         let state = Arc::clone(&state);
         async move {
             loop {
-                blockchain_work::load_all_e5_events(&state).await;
+                let _ = blockchain_work::load_all_e5_events(&state).await;
                 sleep(Duration::from_secs(3*60/* 3min */)).await;
             }
         }
@@ -256,6 +256,7 @@ async fn schedule_background_jobs(
         }
     });
     
+    tokio::spawn(telemetry_work::run_telemetry_loop(Arc::clone(&state)));
 
     Ok(())
 }

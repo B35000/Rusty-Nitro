@@ -3,6 +3,7 @@ pub mod socket_work;
 pub mod blockchain_work;
 pub mod coin_ether_price_work;
 pub mod telemetry_work;
+pub mod tag_price_work;
 
 
 /* imports and required external crates */
@@ -88,6 +89,7 @@ pub struct AppState {
     http: reqwest::Client,
     sync: Arc<RwLock<HashMap<String, E5SyncState>>>,
     pub live: Arc<RwLock<LiveData>>,
+    tag_index_block_number: Arc<RwLock<HashMap<String, i64>>>
 }
 
 #[derive(Debug, Default)]
@@ -311,6 +313,7 @@ async fn load_backup() -> Result<AppState, Box<dyn std::error::Error>> {
         http: reqwest::Client::new(),
         sync: Arc::new(RwLock::new(HashMap::new())),
         live: Arc::new(RwLock::new(live_data_obj)),
+        tag_index_block_number: Arc::new(RwLock::new(HashMap::new())),
     };
     
     Ok(state)

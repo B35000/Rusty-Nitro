@@ -214,8 +214,9 @@ async fn database_size(state: &Shared) -> Result<i64, sqlx::Error> {
         .fetch_one(&state.db)
         .await
 }
-pub async fn fetch_telemetry_data(state: &Shared) 
--> Result<Vec<TelemetrySample>, sqlx::Error> {
+
+
+pub async fn fetch_telemetry_data(state: &Shared) -> Result<Vec<TelemetrySample>, sqlx::Error> {
     let timestamp = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap_or_default()
@@ -229,6 +230,10 @@ pub async fn fetch_telemetry_data(state: &Shared)
 
     Ok(samples)
 }
+
+
+
+
 
 
 

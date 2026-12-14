@@ -156,9 +156,9 @@ async fn get_e5_addresses(
 
 #[derive(sqlx::FromRow, Clone)]
 pub struct E5RPC {
-    e5: String,
-    position: i64,
-    link: String,
+    pub e5: String,
+    pub position: i64,
+    pub link: String,
 }
 
 async fn get_e5_rpcs(
@@ -181,10 +181,10 @@ async fn get_e5_rpcs(
 
 #[derive(sqlx::FromRow, Clone)]
 pub struct E5SequencingInfo {
-    e5: String,
-    first_block: u64,
-    current_block: u64,
-    iteration: u64
+    pub e5: String,
+    pub first_block: u64,
+    pub current_block: u64,
+    pub iteration: u64
 }
 
 async fn get_e5_sequencing_info(
@@ -201,7 +201,7 @@ async fn get_e5_sequencing_info(
     Ok(rows)
 }
 
-async fn get_all_e5s_sequencing_info(
+pub async fn get_all_e5s_sequencing_info(
     state: &Shared, 
 ) -> Result<Vec<E5SequencingInfo>, sqlx::Error> {
     let mut tx = state.db.begin().await?;
@@ -974,6 +974,18 @@ async fn cid_already_stored(
     Ok(found.is_some())
 }
 
+
+pub async fn fetch_cid_data_from_hash(
+    state: &Shared,
+    cid: &str
+) -> Result<Option<String>, sqlx::Error> {
+    sqlx::query_scalar("SELECT raw FROM ecid_data WHERE cid = ?")
+        .bind(cid)
+        .fetch_optional(&state.db)
+        .await
+
+}
+
 async fn store_run_data(
     state: &Shared,
     cid: &str,
@@ -1341,6 +1353,11 @@ async fn record_reorg(
 
     Ok(())
 }
+
+
+
+
+
 
 
 

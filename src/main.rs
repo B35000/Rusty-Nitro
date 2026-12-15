@@ -4,6 +4,7 @@ pub mod blockchain_work;
 pub mod coin_ether_price_work;
 pub mod telemetry_work;
 pub mod tag_price_work;
+pub mod obligation_work;
 
 
 /* imports and required external crates */
@@ -14,7 +15,10 @@ use std::{
     time::Duration,
     error
 };
-use alloy::transports::http::reqwest::RequestBuilder;
+use alloy::{
+    transports::http::reqwest::RequestBuilder,
+    primitives::{U256, Address, address}
+};
 use axum::{
     extract::{Path, State as AxumState}, 
     routing::{get, post}, 
@@ -89,7 +93,9 @@ pub struct AppState {
     http: reqwest::Client,
     sync: Arc<RwLock<HashMap<String, E5SyncState>>>,
     pub live: Arc<RwLock<LiveData>>,
-    tag_index_block_number: Arc<RwLock<HashMap<String, i64>>>
+    tag_index_block_number: Arc<RwLock<HashMap<String, i64>>>,
+    user_obligation_block_number: Arc<RwLock<HashMap<String, i64>>>,
+    privacy_address: Address,
 }
 
 #[derive(Debug, Default)]
@@ -260,6 +266,26 @@ async fn schedule_background_jobs(
     
     tokio::spawn(telemetry_work::run_telemetry_loop(Arc::clone(&state)));
 
+    tokio::spawn({
+        let state = Arc::clone(&state);
+        async move {
+            loop {
+                let _ = tag_price_work::update_tag_indexer_price_tracking_info(&state).await;
+                sleep(Duration::from_secs(12*60/* 12min */)).await;
+            }
+        }
+    });
+
+    tokio::spawn({
+        let state = Arc::clone(&state);
+        async move {
+            loop {
+                let _ = obligation_work::update_user_obligation_data(&state).await;
+                sleep(Duration::from_secs(12*60/* 12min */)).await;
+            }
+        }
+    });
+    
     Ok(())
 }
 
@@ -314,6 +340,8 @@ async fn load_backup() -> Result<AppState, Box<dyn std::error::Error>> {
         sync: Arc::new(RwLock::new(HashMap::new())),
         live: Arc::new(RwLock::new(live_data_obj)),
         tag_index_block_number: Arc::new(RwLock::new(HashMap::new())),
+        user_obligation_block_number: Arc::new(RwLock::new(HashMap::new())),
+        privacy_address: address!("0xdC97d6dD8FF673f2A9D7569AcBb0A5df22f70276"),
     };
     
     Ok(state)

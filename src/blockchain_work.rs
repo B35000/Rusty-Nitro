@@ -2,7 +2,7 @@ use crate::AppState;
 use crate::E5SyncState;
 
 use alloy::{
-    primitives::{U256, address},
+    primitives::{U256, address, Address},
     providers::ProviderBuilder,
     eips::BlockNumberOrTag, 
     primitives::B256, 
@@ -13,6 +13,7 @@ use std::{
     collections::{BTreeMap, HashMap},
     time::Duration,
     error::Error,
+    str::FromStr
 };
 // use sqlx::sqlite::{
 //     SqliteConnectOptions, 
@@ -1356,6 +1357,28 @@ async fn record_reorg(
 
 
 
+pub async fn get_accounts_address(
+    state: &Shared, 
+    account_id: &str, 
+    e5: &str
+) -> Result<Option<Address>, Box<dyn Error>> {
+    let account: i64 = account_id.parse()?;
+
+    let loaded_address: Option<String> = sqlx::query_scalar(
+        "SELECT address FROM accounts WHERE e5 = ? AND account_id = ?"
+    )
+    .bind(e5)
+    .bind(account)
+    .fetch_optional(&state.db)
+    .await?;
+
+    Ok(Some(
+        loaded_address
+            .map(|add| add.parse::<Address>())
+            .transpose()?
+            .unwrap_or(Address::ZERO)
+    ))
+}
 
 
 
